@@ -340,6 +340,7 @@ function render() {
 
 render();
 loadData();
+if("serviceWorker" in navigator){navigator.serviceWorker.register("./firebase-messaging-sw.js").catch(()=>{});}
 </script>
 </body>
 </html>

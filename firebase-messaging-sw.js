@@ -42,3 +42,61 @@ self.addEventListener('notificationclick', event => {
     })
   );
 });
+
+// ============================================
+// Offline cache: the family app opens and the shopping list works with no reception.
+// Pages: network first (4s), fall back to the saved copy. Firebase SDK/fonts/icons: saved copy first.
+// ============================================
+const OFFLINE_CACHE = 'family-offline-v1';
+const OFFLINE_PAGES = ['./', './index.html', './home.html', './shopping.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
+const OFFLINE_SDK = [
+  'https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js',
+  'https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js',
+  'https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js'
+];
+
+self.addEventListener('install', event => {
+  self.skipWaiting();
+  event.waitUntil(caches.open(OFFLINE_CACHE).then(cache => Promise.all([
+    ...OFFLINE_PAGES.map(u => cache.add(u).catch(() => {})),
+    ...OFFLINE_SDK.map(u => fetch(u, { mode: 'no-cors' }).then(r => cache.put(u, r)).catch(() => {}))
+  ])));
+});
+
+self.addEventListener('activate', event => {
+  event.waitUntil(caches.keys()
+    .then(keys => Promise.all(keys.filter(k => k.startsWith('family-offline-') && k !== OFFLINE_CACHE).map(k => caches.delete(k))))
+    .then(() => self.clients.claim()));
+});
+
+self.addEventListener('fetch', event => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+
+  if (req.mode === 'navigate' && url.origin === self.location.origin) {
+    event.respondWith((async () => {
+      const cache = await caches.open(OFFLINE_CACHE);
+      const net = fetch(req).then(res => { if (res.ok) cache.put(req, res.clone()); return res; });
+      try {
+        return await Promise.race([net, new Promise((_, rej) => setTimeout(() => rej(new Error('slow')), 4000))]);
+      } catch (e) {
+        const hit = await cache.match(req, { ignoreSearch: true });
+        if (hit) return hit;
+        return net.catch(async () => (await cache.match('./index.html')) || Response.error());
+      }
+    })());
+    return;
+  }
+
+  const isAsset = (url.hostname === 'www.gstatic.com' && url.pathname.startsWith('/firebasejs/'))
+    || url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com'
+    || (url.origin === self.location.origin && /\.(png|webmanifest)$/.test(url.pathname));
+  if (isAsset) {
+    event.respondWith(caches.open(OFFLINE_CACHE).then(async cache => {
+      const hit = await cache.match(req, { ignoreVary: true });
+      const net = fetch(req).then(r => { if (r.ok || r.type === 'opaque') cache.put(req, r.clone()); return r; }).catch(() => hit);
+      return hit || net;
+    }));
+  }
+});

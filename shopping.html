@@ -216,7 +216,6 @@ const MEMBER_PHOTOS = {
 const CATEGORIES = [
   {id:"short",label:"טווח קצר",icon:"🥛",color:"#22c55e",bg:"#f0fdf4",disappear:true,hasQty:true},
   {id:"long",label:"טווח ארוך",icon:"🧴",color:"#6366f1",bg:"#eef2ff",disappear:false,hasQty:true},
-  {id:"vlong",label:"טווח ארוך מאוד",icon:"🏷️",color:"#ec4899",bg:"#fdf2f8",disappear:false,hasQty:false},
   {id:"general",label:"כללי",icon:"📝",color:"#64748b",bg:"#f8fafc",disappear:true,hasQty:false},
   {id:"vouchers",label:"שוברים ותווים",icon:"🎟️",color:"#0ea5e9",bg:"#f0f9ff",disappear:false,hasQty:false,isVoucher:true},
 ];
@@ -292,22 +291,65 @@ function exportTxt(items,label,vl,plain){
 // ============================================
 // FIREBASE
 // ============================================
-function fbPush(p,v){db.ref(p).push(v)}
-function fbRemove(p){db.ref(p).remove()}
-function fbUpdate(p,v){db.ref(p).update(v)}
+// ============================================
+// OFFLINE: local copy on the phone + queue of changes made without reception
+// ============================================
+const CACHE_KEY="fshop-cache-v1",OUTBOX_KEY="fshop-outbox-v1";
+let RAW={lists:{},history:{}},OUTBOX=[];
+try{const c=JSON.parse(localStorage.getItem(CACHE_KEY)||"null");if(c){RAW={lists:c.lists||{},history:c.history||{}};S.lastSync=c.at||0;}}catch(e){}
+try{OUTBOX=JSON.parse(localStorage.getItem(OUTBOX_KEY)||"[]")||[];}catch(e){OUTBOX=[];}
+function saveCache(){try{localStorage.setItem(CACHE_KEY,JSON.stringify({lists:RAW.lists,history:RAW.history,at:S.lastSync||0}));}catch(e){}}
+function saveOutbox(){try{localStorage.setItem(OUTBOX_KEY,JSON.stringify(OUTBOX));}catch(e){}}
+function rebuild(){
+  const d=RAW.lists||{};
+  const parse=o=>o?Object.entries(o).filter(([k,v])=>v&&typeof v==="object"&&v.name!==undefined).map(([k,v])=>({...v,_k:k})).sort((a,b)=>(a.ord!=null&&b.ord!=null)?a.ord-b.ord:(a.addedAt||0)-(b.addedAt||0)):[];
+  S.lists={short:parse(d.short),long:parse(d.long),vlong:parse(d.vlong),general:parse(d.general),vouchers:parse(d.vouchers)};
+  S.history=Object.entries(RAW.history||{}).map(([k,v])=>({...v,_k:k})).sort((a,b)=>(b.at||0)-(a.at||0));
+}
+function setPath(root,path,val){
+  const parts=path.split("/");let o=root;
+  for(let i=0;i<parts.length-1;i++){if(!o[parts[i]]||typeof o[parts[i]]!=="object")o[parts[i]]={};o=o[parts[i]];}
+  const last=parts[parts.length-1];
+  if(val===null||val===undefined)delete o[last];else o[last]=val;
+}
+function applyLocal(op){
+  const root={lists:RAW.lists,history:RAW.history};
+  if(op.type==="set")setPath(root,op.path,JSON.parse(JSON.stringify(op.val)));
+  else if(op.type==="remove")setPath(root,op.path,null);
+  else if(op.type==="update")Object.entries(op.val).forEach(([k,v])=>setPath(root,op.path+"/"+k,v));
+  RAW.lists=root.lists||{};RAW.history=root.history||{};
+}
+function sendOp(op){
+  const ref=db.ref(op.path);
+  const p=op.type==="set"?ref.set(op.val):op.type==="update"?ref.update(op.val):ref.remove();
+  return p.then(()=>{OUTBOX=OUTBOX.filter(x=>x.id!==op.id);saveOutbox();render();}).catch(e=>console.warn("sync",e));
+}
+function fbWrite(op){
+  op.id=gid();OUTBOX.push(op);saveOutbox();
+  applyLocal(op);saveCache();rebuild();render();
+  return sendOp(op);
+}
+function fbPush(p,v){const k=db.ref(p).push().key;return fbWrite({type:"set",path:p+"/"+k,val:v});}
+function fbRemove(p){return fbWrite({type:"remove",path:p});}
+function fbUpdate(p,v){return fbWrite({type:"update",path:p,val:v});}
+
+// Show the saved copy immediately, even with no reception
+if(localStorage.getItem(CACHE_KEY)){rebuild();S.loaded=true;}
 
 function startListeners(){
+  // Resend changes that were made offline in an earlier session (safe to repeat)
+  OUTBOX.forEach(sendOp);
   db.ref("lists").on("value",snap=>{
-    const d=snap.val()||{};
-    const parse=o=>o?Object.entries(o).map(([k,v])=>({...v,_k:k})).sort((a,b)=>(a.ord!=null&&b.ord!=null)?a.ord-b.ord:(a.addedAt||0)-(b.addedAt||0)):[];
-    S.lists={short:parse(d.short),long:parse(d.long),vlong:parse(d.vlong),general:parse(d.general),vouchers:parse(d.vouchers)};
+    RAW.lists=snap.val()||{};S.lastSync=Date.now();saveCache();rebuild();
     S.loaded=true;render();
   });
   db.ref("history").on("value",snap=>{
-    const d=snap.val()||{};
-    S.history=Object.entries(d).map(([k,v])=>({...v,_k:k})).sort((a,b)=>(b.at||0)-(a.at||0));
+    RAW.history=snap.val()||{};S.lastSync=Date.now();saveCache();rebuild();
     render();
   });
+  // Reconnect fast when reception comes back or the app is reopened
+  window.addEventListener("online",()=>db.goOnline());
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden){db.goOffline();db.goOnline();}});
   db.ref(".info/connected").on("value",snap=>{S.connected=snap.val()===true;render();});
 
   // Notifications for "general" category changes
@@ -459,7 +501,7 @@ function moveItem(tabId,key,dir){
   arr.splice(newIdx,0,moved);
   const updates={};
   arr.forEach((it,i)=>{updates[`${it._k}/ord`]=i;});
-  db.ref(`lists/${tabId}`).update(updates).then(()=>{
+  fbUpdate(`lists/${tabId}`,updates).then(()=>{
     setTimeout(()=>{
       const el=document.getElementById(`i-${key}`);
       if(el){el.classList.add("item-moved");setTimeout(()=>el.classList.remove("item-moved"),600);}
@@ -498,7 +540,7 @@ function moveToPos(tabId,key,targetIdx){
   const updates={};
   arr.forEach((it,i)=>{updates[`${it._k}/ord`]=i;});
   S.moveMenuKey=null;
-  db.ref(`lists/${tabId}`).update(updates).then(()=>{
+  fbUpdate(`lists/${tabId}`,updates).then(()=>{
     setTimeout(()=>{
       const el=document.getElementById(`i-${key}`);
       if(el){el.classList.add("item-moved");setTimeout(()=>el.classList.remove("item-moved"),600);}
@@ -642,7 +684,7 @@ function dndEnd(){
   if(newOrder.length>0){
     const updates={};
     newOrder.forEach((k,i)=>{updates[`${k}/ord`]=i;});
-    db.ref(`lists/${S.tab}`).update(updates);
+    fbUpdate(`lists/${S.tab}`,updates);
   }
 
   dnd.active=false;dnd.srcKey=null;dnd.srcEl=null;dnd.list=null;
@@ -739,7 +781,7 @@ function render(){
         <button class="header-icon-btn" onclick="toggleP('hist')" style="${S.showHist?'background:#e0e7ff;color:#6366f1;':''}" title="היסטוריה">📋</button>
         <button class="header-icon-btn" onclick="toggleP('exp')" style="${S.showExp?'background:#e0e7ff;color:#6366f1;':''}" title="ייצוא">📤</button>
       </div>
-      <div class="header-title">🛒 קניות <span class="sync-dot ${S.connected?'on':'off'}"></span></div>
+      <div class="header-title">🛒 קניות <span class="sync-dot ${S.connected?'on':'off'}"></span>${!S.connected?`<span style="font-size:11px;font-weight:500;opacity:.8;margin-right:6px;">אופליין${OUTBOX.length?` · ${OUTBOX.length} שינויים ממתינים`:""}${S.lastSync?` · עודכן ${new Date(S.lastSync).toLocaleString("he-IL",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}`:""}</span>`:(OUTBOX.length?`<span style="font-size:11px;opacity:.8;margin-right:6px;">מסנכרן…</span>`:"")}</div>
       <div style="display:flex;gap:6px;">
         <button class="header-icon-btn" onclick="toggleDark()">${dk?"☀️":"🌙"}</button>
         <button class="header-icon-btn" onclick="location.href='index.html'">🏠</button>
@@ -998,6 +1040,7 @@ document.addEventListener("click",()=>{if(S.moveMenuKey){S.moveMenuKey=null;rend
 // ============================================
 startListeners();
 render();
+if("serviceWorker" in navigator){navigator.serviceWorker.register("./firebase-messaging-sw.js").catch(()=>{});}
 </script>
 </body>
 </html>

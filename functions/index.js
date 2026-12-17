@@ -27,6 +27,7 @@ function israelOffsetMs(date) {
 }
 
 function occursOn(ev, dateString) {
+  if (ev.exceptions && ev.exceptions[dateString]) return false; // occurrence changed or deleted on its own
   if (dateString < ev.date) return false;
   if (ev.endDate && dateString > ev.endDate) return false;
   if (!ev.repeat || ev.repeat === 'none') return ev.date === dateString;

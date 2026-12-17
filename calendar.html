@@ -374,6 +374,12 @@ function saveEvent() {
     addedAt:    Date.now(),
   };
 
+  if (S.editKey && S.editOcc && isSeries(window.__ev[S.editKey])) {
+    S.seriesAsk = { action:'save', key:S.editKey, occ:S.editOcc, ev };
+    render();
+    return;
+  }
+
   if (S.editKey) {
     db.ref(`calendar/events/${S.editKey}`).update(ev);
     toast("✅ האירוע עודכן");
@@ -388,7 +394,12 @@ function saveEvent() {
   render();
 }
 
-function deleteEvent(key) {
+function deleteEvent(key, occDate) {
+  if (occDate && isSeries(window.__ev[key])) {
+    S.seriesAsk = { action:'delete', key, occ:occDate };
+    render();
+    return;
+  }
   db.ref(`calendar/events/${key}`).remove();
   S.showForm = false;
   S.editKey  = null;
@@ -396,11 +407,63 @@ function deleteEvent(key) {
   render();
 }
 
+// User picked "only this occurrence" / "whole series" for a repeating event
+function applySeriesChoice(scope) {
+  const a = S.seriesAsk;
+  S.seriesAsk = null;
+  if (!a || scope === 'cancel') { render(); return; }
+  const series = window.__ev[a.key];
+  const ref = db.ref(`calendar/events/${a.key}`);
+
+  if (a.action === 'delete') {
+    if (scope === 'one') { ref.child(`exceptions/${a.occ}`).set(true); toast("🗑 האירוע הזה נמחק (שאר הסדרה נשארה)"); }
+    else { ref.remove(); toast("🗑 כל הסדרה נמחקה"); }
+  } else if (scope === 'one') {
+    // Skip this date in the series and save the changes as a one-time event
+    ref.child(`exceptions/${a.occ}`).set(true);
+    db.ref("calendar/events").push({ ...a.ev, repeat:'none', endDate:null, customDays:null, seriesKey:a.key });
+    toast("✅ רק האירוע הזה עודכן");
+  } else {
+    // Whole series: keep the series start; if the date was moved, shift the whole series by the same days
+    const shift = Math.round((pd(a.ev.date) - pd(a.occ)) / 86400000);
+    const start = new Date(pd(series ? series.date : a.ev.date).getTime() + shift * 86400000);
+    ref.update({ ...a.ev, date: ds(start) });
+    toast("✅ כל הסדרה עודכנה");
+  }
+  S.showForm = false; S.editKey = null; S.editOcc = null;
+  F = blankF();
+  render();
+}
+
+function renderSeriesAsk(isDk) {
+  const a = S.seriesAsk;
+  const del = a.action === 'delete';
+  const bg = isDk ? '#1e293b' : 'white', tx = isDk ? '#e2e8f0' : '#1e293b';
+  const btn = (scope, label, style) => `<button onclick="applySeriesChoice('${scope}')" style="width:100%;padding:13px;border-radius:12px;font-size:14px;font-weight:600;font-family:inherit;margin-top:8px;${style}">${label}</button>`;
+  return `<div style="position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:900;display:flex;align-items:center;justify-content:center;padding:20px;" onclick="applySeriesChoice('cancel')">
+    <div onclick="event.stopPropagation()" style="background:${bg};color:${tx};border-radius:18px;padding:20px;width:100%;max-width:340px;text-align:center;">
+      <div style="font-size:30px;">🔄</div>
+      <div style="font-size:16px;font-weight:700;margin:6px 0 2px;">${del ? 'מחיקת אירוע חוזר' : 'שינוי אירוע חוזר'}</div>
+      <div style="font-size:12px;color:#64748b;margin-bottom:6px;">${fmtDate(a.occ)}</div>
+      ${btn('one', del ? 'מחק רק את האירוע הזה' : 'שנה רק את האירוע הזה', 'background:#6366f1;color:white;')}
+      ${btn('all', del ? 'מחק את כל הסדרה' : 'שנה את כל הסדרה', del ? 'background:#fef2f2;color:#ef4444;' : (isDk ? 'background:#334155;color:#e2e8f0;' : 'background:#eef2ff;color:#4f46e5;'))}
+      ${btn('cancel', 'ביטול', 'background:transparent;color:#64748b;')}
+    </div>
+  </div>`;
+}
+
 // ══════════════════════════════════════════
 // REPEAT EXPANSION
 // ══════════════════════════════════════════
 // Returns occurrences of ev between from..to (Date or YYYY-MM-DD)
+// A repeating series (not a multi-day range) — single occurrences can be changed separately
+function isSeries(ev) { return !!ev && ['daily','weekly','monthly','custom'].includes(ev.repeat); }
+
 function getOccurrences(ev, from, to) {
+  const occ = _getOccurrences(ev, from, to);
+  return ev.exceptions ? occ.filter(o => !ev.exceptions[o.occDate]) : occ;
+}
+function _getOccurrences(ev, from, to) {
   const base   = pd(ev.date);
   const fromD  = (from instanceof Date) ? from : pd(from);
   let   toD    = (to   instanceof Date) ? to   : pd(to);
@@ -612,13 +675,14 @@ function openForm(date) {
   render();
   setTimeout(() => document.getElementById('ft')?.focus(), 80);
 }
-function openEdit(key) {
+function openEdit(key, occDate) {
   const ev = window.__ev[key];
   if (!ev) return;
   S.editKey  = key;
+  S.editOcc  = (occDate && isSeries(ev)) ? occDate : null;
   F = {
     title:      ev.title  || "",
-    date:       ev.date   || ds(_today),
+    date:       S.editOcc || ev.date || ds(_today),
     time:       ev.time   || "09:00",
     allDay:     ev.allDay || false,
     repeat:     ev.repeat || "none",
@@ -634,7 +698,7 @@ function openEdit(key) {
   render();
 }
 function closeForm() {
-  S.showForm = false; S.editKey = null; render();
+  S.showForm = false; S.editKey = null; S.editOcc = null; render();
 }
 function setEventType(t) { F.eventType = t; render(); }
 function toggleAdv(v) {
@@ -785,6 +849,7 @@ function render() {
 
   // ── Form ──
   if (S.showForm) h += renderForm(isDk);
+  if (S.seriesAsk) h += renderSeriesAsk(isDk);
 
   app.innerHTML = h;
 }
@@ -879,7 +944,7 @@ function renderCalendar(isDk) {
   if (!dayEvs.length) {
     h += `<div style="text-align:center;padding:14px;color:#94a3b8;font-size:13px;">אין אירועים ביום זה</div>`;
   } else {
-    h += dayEvs.map(ev => evCard(ev, isDk)).join('');
+    h += dayEvs.map(ev => evCard(ev, isDk, S.selDate)).join('');
   }
   h += `</div></div>`; // close day-panel + cal-view-wrap
   return h;
@@ -914,7 +979,7 @@ function renderUpcoming(isDk) {
       const advLbl  = advLabel(ev);
       const firstM  = (ev.members||[])[0] || S.me;
       const cl      = mc(firstM);
-      h += `<div class="up-ev" style="background:${bg};" onclick="openEdit('${ev._k}')">
+      h += `<div class="up-ev" style="background:${bg};" onclick="openEdit('${ev._k}','${ev.occDate}')">
         <div style="width:4px;border-radius:3px;background:${color};align-self:stretch;flex-shrink:0;min-height:36px;"></div>
         <div class="ev-avatar" style="background:${isDk?cl.darkBg:cl.bg};color:${isDk?cl.darkText:cl.text};">${firstM.charAt(0)}</div>
         <div style="flex:1;min-width:0;">
@@ -927,7 +992,7 @@ function renderUpcoming(isDk) {
           <div class="chips">${chips}</div>
           ${ev.note?`<div style="font-size:11px;color:#64748b;font-style:italic;margin-top:3px;">💬 ${esc(ev.note)}</div>`:''}
         </div>
-        <button class="del-btn" onclick="event.stopPropagation();deleteEvent('${ev._k}')">✕</button>
+        <button class="del-btn" onclick="event.stopPropagation();deleteEvent('${ev._k}','${ev.occDate}')">✕</button>
       </div>`;
     }
     h += `</div>`;
@@ -946,7 +1011,8 @@ function renderAll(isDk) {
 }
 
 // ── Event card (shared) ──
-function evCard(ev, isDk) {
+function evCard(ev, isDk, occDate) {
+  const occArg = occDate ? `,'${occDate}'` : '';
   const color  = ev.color || '#6366f1';
   const bg     = isDk ? '#263349' : 'white';
   const chips  = (ev.members||[]).map(m => memberChip(m, isDk)).join('');
@@ -959,7 +1025,7 @@ function evCard(ev, isDk) {
   const avatarContentM = photoM
     ? `<img src="${photoM}" alt="${esc(firstM)}" style="width:100%;height:100%;object-fit:cover;object-position:center top;border-radius:50%;">`
     : firstM.charAt(0);
-  return `<div class="ev-card" style="background:${bg};" onclick="openEdit('${ev._k}')">
+  return `<div class="ev-card" style="background:${bg};" onclick="openEdit('${ev._k}'${occArg})">
     <div class="ev-color-bar" style="background:${color};"></div>
     <div class="ev-avatar" style="background:${isDk?cl.darkBg:cl.bg};color:${isDk?cl.darkText:cl.text};overflow:hidden;">${avatarContentM}</div>
     <div class="ev-body">
@@ -972,7 +1038,7 @@ function evCard(ev, isDk) {
       <div class="chips">${chips}</div>
       ${ev.note?`<div style="font-size:11px;color:#64748b;font-style:italic;margin-top:3px;">💬 ${esc(ev.note)}</div>`:''}
     </div>
-    <button class="del-btn" onclick="event.stopPropagation();deleteEvent('${ev._k}')">✕</button>
+    <button class="del-btn" onclick="event.stopPropagation();deleteEvent('${ev._k}'${occArg})">✕</button>
   </div>`;
 }
 
@@ -1122,7 +1188,7 @@ function renderForm(isDk) {
       <button class="btn-save" onclick="saveEvent()">${S.editKey?'💾 שמור שינויים':'✅ הוסף אירוע'}</button>
     </div>
 
-    ${S.editKey?`<button class="btn-del" onclick="if(confirm('למחוק את האירוע?'))deleteEvent('${S.editKey}')">🗑 מחק אירוע</button>`:''}
+    ${S.editKey?`<button class="btn-del" onclick="${S.editOcc?`deleteEvent('${S.editKey}','${S.editOcc}')`:`if(confirm('למחוק את האירוע?'))deleteEvent('${S.editKey}')`}">🗑 מחק אירוע</button>`:''}
   </div>`;
 }
 

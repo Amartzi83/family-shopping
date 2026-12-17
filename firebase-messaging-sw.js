@@ -15,6 +15,9 @@ const messaging = firebase.messaging();
 
 // Handle background push messages (app is closed/minimized)
 messaging.onBackgroundMessage(payload => {
+  // Messages with a notification payload are already shown by the Firebase SDK.
+  // Showing them here too caused every reminder to appear twice.
+  if (payload.notification) return;
   const n = (payload.webpush && payload.webpush.notification) || payload.notification || {};
   return self.registration.showNotification(n.title || 'תזכורת', {
     body:            n.body || '',
@@ -30,6 +33,8 @@ messaging.onBackgroundMessage(payload => {
 });
 
 self.addEventListener('notificationclick', event => {
+  // Notifications shown by the Firebase SDK handle their own click (fcmOptions.link)
+  if (event.notification.data && event.notification.data.FCM_MSG) return;
   event.notification.close();
   const url = (event.notification.data && event.notification.data.url)
     || 'https://Amartzi83.github.io/family-shopping/calendar.html';

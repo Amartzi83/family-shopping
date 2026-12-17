@@ -97,18 +97,24 @@ async function checkReminders() {
         const notifBody  = `${ev.time}${advTxt}`;
 
         console.log(`"${ev.title}" ${dateString} ${ev.time} adv=${adv} → members: ${ev.members.join(', ')}`);
+        const sentTokens = new Set(); // one push per device, even if its token is saved twice
         for (const member of ev.members) {
           const memberTokens = allTokens[member] || {};
           if (!Object.keys(memberTokens).length) console.log(`  ${member}: no registered devices`);
           for (const [deviceId, token] of Object.entries(memberTokens)) {
             if (!token || typeof token !== 'string') continue;
+            if (sentTokens.has(token)) {
+              console.log(`  ${member}/${deviceId}: duplicate token, skipped`);
+              continue;
+            }
+            sentTokens.add(token);
 
             promises.push(
               messaging.send({
                 token,
                 notification: { title: notifTitle, body: notifBody },
                 webpush: {
-                  notification: { requireInteraction: true, dir: 'rtl', lang: 'he', tag: notifKey, vibrate: [200,100,200] },
+                  notification: { requireInteraction: true, dir: 'rtl', lang: 'he', tag: notifKey, vibrate: [200,100,200], icon: `${SITE_URL}/icon-192.png`, badge: `${SITE_URL}/icon-192.png` },
                   fcmOptions: { link: `${SITE_URL}/calendar.html` },
                 },
               }).then(id => db.ref(`notif_debug/${notifKey}/${member}_${deviceId}`).set(`OK ${id}`))

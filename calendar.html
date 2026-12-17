@@ -122,6 +122,19 @@ button{cursor:pointer;border:none;background:none;font-family:inherit;-webkit-ap
 .frow .fg{flex:1}
 .fsel{width:100%;border:1.5px solid #e2e8f0;border-radius:10px;padding:10px 12px;font-size:13px;font-family:inherit;color:#1e293b;background:white;-webkit-appearance:none;appearance:none}
 .fsel:focus{border-color:#6366f1}
+.sheet{direction:rtl;text-align:right}
+.sheet .flbl,.sheet .finput,.sheet .fsel,.sheet textarea{text-align:right;direction:rtl}
+.sheet input[type=date]{direction:rtl;text-align:right}
+.sheet input[type=date]::-webkit-date-and-time-value{text-align:right}
+.sheet .check-row{justify-content:flex-start}
+.time-pick{display:flex;gap:6px;align-items:center}
+.time-pick .hm{display:flex;gap:4px;align-items:center;direction:ltr;flex:1}
+.time-pick select{flex:1;text-align:center;text-align-last:center;padding:10px 4px;font-size:15px;font-weight:600}
+.time-pick .colon{font-weight:700;color:#64748b}
+.clock-tg{display:inline-flex;gap:2px;margin-right:6px;vertical-align:middle;background:#f1f5f9;border-radius:8px;padding:2px}
+.clock-tg button{font-size:10px;font-weight:600;padding:2px 7px;border-radius:6px;color:#64748b;font-family:inherit}
+.clock-tg button.on{background:#6366f1;color:white}
+.dark .clock-tg{background:#334155}
 .mems-grid{display:flex;gap:6px;flex-wrap:wrap}
 .mem-check{border-radius:20px;padding:7px 14px;font-size:13px;font-weight:500;border:1.5px solid #e2e8f0;transition:all .15s;background:white;color:#64748b;font-family:inherit}
 .color-row{display:flex;gap:8px;flex-wrap:wrap}
@@ -265,6 +278,7 @@ const REPEATS = [
 const _today = new Date();
 let S = {
   me:           localStorage.getItem("fcal-me") || "",
+  clock12:      localStorage.getItem("fcal-clock") === "12",
   connected:    false,
   loaded:       false,
   events:       [],
@@ -305,9 +319,51 @@ function fmtDate(s) {
   const d = pd(s);
   return `${d.getDate()} ב${MONTHS_HE[d.getMonth()]}`;
 }
+// Time format: 24h (18:00) or 12h (6:00 בערב), saved per phone
+function dayPart(h) {
+  if (h < 5)  return 'בלילה';
+  if (h < 12) return 'בבוקר';
+  if (h < 16) return 'בצהריים';
+  if (h < 18) return 'אחה״צ';
+  return 'בערב';
+}
+function fmtClock(t) {
+  if (!t) return "";
+  const [h, m] = t.split(':').map(Number);
+  if (!S.clock12) return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`;
+  return `${h % 12 || 12}:${String(m).padStart(2,'0')} ${dayPart(h)}`;
+}
 function fmtTime(ev) {
   if (ev.allDay) return "כל היום";
-  return ev.time || "";
+  return fmtClock(ev.time);
+}
+function setClock(is12) { S.clock12 = is12; localStorage.setItem('fcal-clock', is12 ? '12' : '24'); render(); }
+function setTimePart(part, v) {
+  let [h, m] = (F.time || '09:00').split(':').map(Number);
+  v = Number(v);
+  if (part === 'h24') h = v;
+  if (part === 'm') m = v;
+  if (part === 'h12') h = (v % 12) + (h >= 12 ? 12 : 0);
+  if (part === 'pm') h = (h % 12) + (v ? 12 : 0);
+  F.time = `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`;
+  render();
+}
+function renderTimePick(iBg, iBd, iC) {
+  const [h, m] = (F.time || '09:00').split(':').map(Number);
+  const st = `background:${iBg};border-color:${iBd};color:${iC};`;
+  const dis = F.allDay ? 'disabled' : '';
+  const pad = n => String(n).padStart(2,'0');
+  const mins = [...new Set([...Array(12).keys()].map(i => i*5).concat([m]))].sort((a,b)=>a-b);
+  const minSel = `<select class="fsel" ${dis} onchange="setTimePart('m',this.value)" style="${st}">${mins.map(x=>`<option value="${x}" ${x===m?'selected':''}>${pad(x)}</option>`).join('')}</select>`;
+  if (!S.clock12) {
+    const hSel = `<select class="fsel" ${dis} onchange="setTimePart('h24',this.value)" style="${st}">${[...Array(24).keys()].map(x=>`<option value="${x}" ${x===h?'selected':''}>${pad(x)}</option>`).join('')}</select>`;
+    return `<div class="time-pick" style="${F.allDay?'opacity:.35;':''}"><div class="hm">${hSel}<span class="colon">:</span>${minSel}</div></div>`;
+  }
+  const h12 = h % 12 || 12;
+  const hSel = `<select class="fsel" ${dis} onchange="setTimePart('h12',this.value)" style="${st}">${[12,1,2,3,4,5,6,7,8,9,10,11].map(x=>`<option value="${x}" ${x===h12?'selected':''}>${x}</option>`).join('')}</select>`;
+  const pSel = `<select class="fsel" ${dis} onchange="setTimePart('pm',this.value)" style="${st}flex:1.3;font-size:13px;"><option value="0" ${h<12?'selected':''}>לפנה״צ</option><option value="1" ${h>=12?'selected':''}>אחה״צ</option></select>`;
+  return `<div class="time-pick" style="${F.allDay?'opacity:.35;':''}"><div class="hm">${hSel}<span class="colon">:</span>${minSel}</div>${pSel}</div>
+    <div style="font-size:11px;color:#6366f1;margin-top:4px;">${F.allDay?'':fmtClock(F.time)}</div>`;
 }
 function repeatLabel(ev) {
   let base = '';
@@ -1108,11 +1164,13 @@ function renderForm(isDk) {
         <input type="date" class="finput" value="${F.date}" oninput="F.date=this.value"
           style="background:${iBg};border-color:${iBd};color:${iC};">
       </div>
-      <div class="fg">
-        <label class="flbl">שעה</label>
-        <input type="time" class="finput" value="${F.time}" oninput="F.time=this.value"
-          ${F.allDay?'disabled':''} style="background:${iBg};border-color:${iBd};color:${iC};${F.allDay?'opacity:.35;':''}">
+    </div>
+
+    <div class="fg">
+      <div class="flbl">שעה
+        <span class="clock-tg"><button class="${S.clock12?'':'on'}" onclick="setClock(false)">24 שעות</button><button class="${S.clock12?'on':''}" onclick="setClock(true)">12 שעות</button></span>
       </div>
+      ${renderTimePick(iBg, iBd, iC)}
     </div>
 
     <div class="fg">

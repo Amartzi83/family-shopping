@@ -384,9 +384,10 @@ function addItem(){
 
 function rmItem(c,k){fbRemove(`lists/${c}/${k}`);}
 
-function markDone(c,k,itemJson){
-  const item=JSON.parse(itemJson);
+function markDone(c,k){
+  const item=(S.lists[c]||[]).find(x=>x._k===k);
   const ct=cat(c);
+  if(!item){rmItem(c,k);return;}
   if(ct.disappear){
     // Save to history for short
     if(c==="short"){
@@ -873,7 +874,6 @@ function render(){
         if(g!==lg){lg=g;h+=`<div class="group-header">${g}</div>`;}
       }
 
-      const itemJ=JSON.stringify(it).replace(/'/g,"\\'").replace(/"/g,"&quot;");
       const isExpired=it.expiry&&new Date(it.expiry)<new Date();
 
       const rowBg=dk?(m.darkBg||"#1e293b"):isExpired?"#fef2f2":m.bg;
@@ -918,7 +918,7 @@ function render(){
         }
       }
 
-      h+=`<button class="check-btn" onclick="markDone('${S.tab}','${it._k}','${itemJ}')"
+      h+=`<button class="check-btn" onclick="markDone('${S.tab}','${it._k}')"
           style="border:2px solid ${c.color}55;color:${c.color};"
           ontouchstart="event.stopPropagation();this.style.background='${c.color}';this.style.color='white'"
           ontouchend="this.style.background='transparent';this.style.color='${c.color}'"

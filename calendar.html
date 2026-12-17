@@ -851,7 +851,10 @@ function render() {
   // ── Header ──
   h += `<div class="header">
     <div class="header-top">
-      <button class="header-icon-btn" onclick="testNotif()" title="בדיקת התראה">🔔</button>
+      <div style="display:flex;gap:6px;">
+        <button class="header-icon-btn" onclick="testNotif()" title="בדיקת התראה">🔔</button>
+        <a class="header-icon-btn" href="https://claude.ai/artifact/4sn9FqGGvktojRVpsmsBDL" target="_blank" rel="noopener" title="הוספת ווידג'ט למסך הבית" aria-label="הוספת ווידג'ט למסך הבית" style="text-decoration:none;color:inherit;">📱</a>
+      </div>
       <div class="header-title">יומן משפחתי
         <span class="sync-dot ${S.connected?'on':'off'}" style="margin-right:4px;"></span>
       </div>

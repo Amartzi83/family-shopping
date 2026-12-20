@@ -275,7 +275,16 @@ const REPEATS = [
 // ══════════════════════════════════════════
 // STATE
 // ══════════════════════════════════════════
-const _today = new Date();
+let _today = new Date();
+// The app can stay open for days: move "today" forward when the date changes
+function refreshToday() {
+  const now = new Date();
+  if (ds(now) === ds(_today)) return false;
+  const old = ds(_today);
+  _today = now;
+  if (typeof S !== 'undefined' && S.selDate === old) { S.selDate = ds(now); S.month = now.getMonth(); S.year = now.getFullYear(); }
+  return true;
+}
 let S = {
   me:           localStorage.getItem("fcal-me") || "",
   clock12:      false, // 24-hour clock only
@@ -449,7 +458,8 @@ function startListeners() {
   });
   // Reconnect fast when reception comes back or the app is reopened
   window.addEventListener("online", () => db.goOnline());
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) { db.goOffline(); db.goOnline(); } });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) { db.goOffline(); db.goOnline(); if (refreshToday()) render(); } });
+  setInterval(() => { if (refreshToday()) render(); }, 60000);
   db.ref(".info/connected").on("value", snap => {
     S.connected = snap.val() === true;
     render();
@@ -771,7 +781,13 @@ function goToday() {
   S.selDate = ds(_today); render();
 }
 function selDate(d) { S.selDate = d; render(); }
-function switchView(v) { S.view = v; render(); }
+function switchView(v) {
+  S.view = v; render();
+  if (v === 'all') jumpToToday();
+}
+function jumpToToday() {
+  requestAnimationFrame(() => { const a = document.getElementById('all-today'); if (a) a.scrollIntoView({ block: 'start' }); });
+}
 
 function openForm(date) {
   S.editKey = null;
@@ -867,6 +883,7 @@ function toast(msg) {
 function render() {
   const app = document.getElementById("app");
   if (!app) return;
+  refreshToday();
 
   // ── Who are you? ──
   if (!S.me) {
@@ -1111,13 +1128,50 @@ function renderUpcoming(isDk) {
   return h;
 }
 
-// ── All events view ──
+// ── All events view: history above, opens at today ──
 function renderAll(isDk) {
   const q = S.searchQ.trim().toLowerCase();
-  let all = [...S.events].sort((a,b)=>a.date.localeCompare(b.date));
-  if (q) all = all.filter(ev => (ev.title||'').toLowerCase().includes(q) || (ev.note||'').toLowerCase().includes(q));
-  if (!all.length) return `<div class="section"><div class="empty"><div class="empty-ic">📋</div><div class="empty-tx">${q?'לא נמצאו תוצאות':'אין אירועים עדיין'}</div></div></div>`;
-  return `<div class="section">${all.map(ev=>evCard(ev,isDk)).join('')}</div>`;
+  const day = 86400000;
+  const t0 = new Date(_today); t0.setHours(0,0,0,0);
+  let occs = [];
+  for (const ev of S.events) {
+    if (!ev.repeat || ev.repeat === 'none') {
+      occs.push(...getOccurrences(ev, pd(ev.date), pd(ev.endDate || ev.date)).slice(0, 1));
+    } else {
+      // a series: the last ~4 months and the coming ~9 months
+      occs.push(...getOccurrences(ev, new Date(t0.getTime() - 120*day), new Date(t0.getTime() + 270*day)));
+    }
+  }
+  if (q) occs = occs.filter(ev => (ev.title||'').toLowerCase().includes(q) || (ev.note||'').toLowerCase().includes(q));
+  if (!occs.length) return `<div class="section"><div class="empty"><div class="empty-ic">📋</div><div class="empty-tx">${q?'לא נמצאו תוצאות':'אין אירועים עדיין'}</div></div></div>`;
+  occs.sort((a,b) => a.occDate !== b.occDate ? a.occDate.localeCompare(b.occDate)
+    : a.allDay !== b.allDay ? (a.allDay ? -1 : 1) : (a.time||'').localeCompare(b.time||''));
+
+  const todStr = ds(_today);
+  const groups = {};
+  for (const o of occs) (groups[o.occDate] = groups[o.occDate] || []).push(o);
+  const dates = Object.keys(groups).sort();
+  const past = dates.filter(d => d < todStr).length;
+  let h = `<div class="section">`;
+  h += `<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;padding:2px 2px 6px;">
+    <span style="font-size:12px;color:#94a3b8;">${past ? `⬆️ גלול למעלה להיסטוריה (${past} ימים)` : ''}</span>
+    <button onclick="jumpToToday()" style="border:none;border-radius:20px;padding:6px 12px;font-family:inherit;font-size:12px;font-weight:700;background:#6366f1;color:white;">📍 היום</button>
+  </div>`;
+  let anchored = false;
+  for (const d of dates) {
+    if (!anchored && d >= todStr) {
+      anchored = true;
+      h += `<div id="all-today" style="scroll-margin-top:175px;"></div>`;
+      if (d !== todStr) h += `<div class="grp-lbl" style="color:#6366f1;">📍 היום — ${fmtDate(todStr)} · אין אירועים</div>`;
+    }
+    const isPast = d < todStr;
+    const label = d === todStr ? `📍 היום — ${fmtDate(d)}` : fmtDate(d);
+    h += `<div style="${isPast ? 'opacity:.6;' : ''}"><div class="grp-lbl" ${d === todStr ? 'style="color:#6366f1;"' : ''}>${label}</div>`;
+    h += groups[d].map(ev => evCard(ev, isDk, ev.repeat && ev.repeat !== 'none' ? ev.occDate : null)).join('');
+    h += `</div>`;
+  }
+  if (!anchored) h += `<div id="all-today" style="scroll-margin-top:175px;"></div><div class="grp-lbl" style="color:#6366f1;">📍 היום — ${fmtDate(todStr)} · אין אירועים קרובים</div>`;
+  return h + `</div>`;
 }
 
 // ── Event card (shared) ──

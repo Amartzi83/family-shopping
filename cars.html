@@ -355,13 +355,16 @@ body.dark .car-plate,body.dark .maint-next,body.dark .exp-date{color:#94a3b8}
 body.dark .exp-note{color:#cbd5e1}
 body.dark .add-exp-btn{background:#1e293b;border-color:#134e4a;color:#5eead4}
 body.dark .form-input{background:#0f172a;border-color:#334155;color:#e2e8f0}
+.rec-box{background:#f8fafc;border-radius:14px;padding:14px;margin-bottom:4px}
+body.dark .rec-box{background:#1e293b}
+body.dark .maint-last{color:#a3b1c6}
 body.dark .modal-title{color:#e2e8f0}
 body.dark .modal-close{background:#334155;color:#94a3b8}
 body.dark .exp-type{background:#134e4a;color:#5eead4}
 body.dark .total-amount{color:#5eead4}
 body.dark .info-label{color:#64748b}
 body.dark .maint-last{border-color:#334155}
-body.dark .maint-last{color:#64748b}
+
 body.dark .hist-row{background:#0f172a}
 body.dark .hist-date{color:#cbd5e1}
 body.dark .hist-cost{color:#e2e8f0}
@@ -1196,7 +1199,7 @@ function openMaintModal(key, label) {
   const nextDate    = (maint[selCarId] || {})[key]?.date || '';
   const histEntries = getHist(selCarId, key);
   const isService   = key === 'service';
-  const allowFiles  = MAINT_ITEMS.find(i => i.key === key)?.allowFiles || false;
+  const allowFiles  = true;  // every category keeps documents
 
   const histRows = histEntries.length
     ? histEntries.map(([id, h]) => {
@@ -1228,9 +1231,9 @@ function openMaintModal(key, label) {
       }).join('')
     : `<div class="no-hist">אין רשומות היסטוריות עדיין</div>`;
 
-  const serviceSection = isService ? `
+  const serviceSection = true ? `
     <div style="margin-top:12px">
-      <div style="font-size:11px;font-weight:700;color:#64748b;margin-bottom:8px;text-transform:uppercase;letter-spacing:.5px">תכולת הטיפול</div>
+      <div style="font-size:11px;font-weight:700;color:#64748b;margin-bottom:8px;text-transform:uppercase;letter-spacing:.5px">פירוט פריטים</div>
       <div id="service-items-list"></div>
       <button type="button" class="add-hist-btn" onclick="addServiceItem()" style="margin-top:2px">+ הוסף פריט</button>
     </div>` : '';
@@ -1265,26 +1268,26 @@ function openMaintModal(key, label) {
       <label for="m-cal">📅 הוסף תזכורת ליומן המשפחתי</label>
     </div>
 
-    <div style="background:#f8fafc;border-radius:14px;padding:14px;margin-bottom:4px">
+    <div class="rec-box">
       <div style="font-size:12px;font-weight:700;color:#64748b;margin-bottom:10px;text-transform:uppercase;letter-spacing:.5px">+ רישום ביצוע</div>
       <div class="form-row">
         <div class="form-group" style="margin-bottom:0">
           <label class="form-label">תאריך ביצוע</label>
-          <input class="form-input" id="m-done" type="date" value="${todayStr()}" style="background:white">
+          <input class="form-input" id="m-done" type="date" value="${todayStr()}">
         </div>
         <div class="form-group" style="margin-bottom:0">
           <label class="form-label">עלות כללית (₪)</label>
-          <input class="form-input" id="m-cost" type="number" placeholder="0" inputmode="decimal" style="background:white">
+          <input class="form-input" id="m-cost" type="number" placeholder="0" inputmode="decimal">
         </div>
       </div>
       <div class="form-group" style="margin-top:10px;margin-bottom:0">
         <label class="form-label">ק"מ בביצוע הטיפול</label>
-        <input class="form-input" id="m-km" type="number" placeholder="לדוגמה: 85000" inputmode="numeric" style="background:white">
+        <input class="form-input" id="m-km" type="number" placeholder="לדוגמה: 85000" inputmode="numeric">
       </div>
       ${serviceSection}
       <div class="form-group" style="margin-top:10px;margin-bottom:0">
         <label class="form-label">הערה</label>
-        <input class="form-input" id="m-note" placeholder="${isService ? 'שם מוסך...' : 'שם מוסך, חברת ביטוח...'}" style="background:white">
+        <input class="form-input" id="m-note" placeholder="${isService ? 'שם מוסך...' : 'שם מוסך, חברת ביטוח...'}">
       </div>
       ${fileInputHtml('m-files')}
     </div>
@@ -1302,7 +1305,7 @@ function openMaintModal(key, label) {
     </div>
   `);
 
-  if (isService) renderServiceItems();
+  renderServiceItems();
   _reopen = () => openMaintModal(key, label);
 }
 
@@ -1324,7 +1327,7 @@ function renderServiceItems() {
   const total = serviceItems.reduce((s, it) => s + (parseFloat(it.price)||0), 0);
   list.innerHTML += `
     <div class="service-total-row">
-      <span>סה"כ תכולת טיפול</span>
+      <span>סה"כ פריטים</span>
       <span id="service-total-amount">${total > 0 ? fmtAmount(total) : '—'}</span>
     </div>`;
 }
@@ -1460,8 +1463,8 @@ function openEditHist(key, id) {
       <label class="form-label">עלות (₪)</label>
       <input class="form-input" id="m-cost" type="number" inputmode="decimal" value="${h.cost ?? ''}">
     </div>
-    ${isService ? `<div style="margin-bottom:12px">
-      <div style="font-size:11px;font-weight:700;color:#64748b;margin-bottom:8px">תכולת הטיפול</div>
+    ${true ? `<div style="margin-bottom:12px">
+      <div style="font-size:11px;font-weight:700;color:#64748b;margin-bottom:8px">פירוט פריטים</div>
       <div id="service-items-list"></div>
       <button type="button" class="add-hist-btn" onclick="addServiceItem()" style="margin-top:2px">+ הוסף פריט</button>
     </div>` : ''}
@@ -1475,7 +1478,7 @@ function openEditHist(key, id) {
     <button class="btn-save" onclick="saveEditHist('${key}','${id}')">💾 שמור שינויים</button>
     <button class="add-hist-btn" style="margin-top:8px" onclick="openMaintModal('${key}','${esc(item?.label || '')}')">← חזרה</button>
   `);
-  if (isService) renderServiceItems();
+  renderServiceItems();
   _reopen = Object.assign(() => openEditHist(key, id), { isForm: true });
 }
 function saveEditHist(key, id) {
@@ -1485,7 +1488,7 @@ function saveEditHist(key, id) {
   const km   = document.getElementById('eh-km').value;
   const note = document.getElementById('eh-note').value.trim();
   const upd = { date, cost: cost ? parseFloat(cost) : null, km: km ? parseInt(km) : null, note: note || null };
-  if (key === 'service') {
+  {
     const valid = serviceItems.filter(it => (it.name || '').trim());
     upd.items = valid.length ? valid.map(it => ({ name: it.name.trim(), price: it.price ? parseFloat(it.price) : null })) : null;
   }

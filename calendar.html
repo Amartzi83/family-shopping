@@ -579,60 +579,47 @@ function getOccurrences(ev, from, to) {
   const occ = _getOccurrences(ev, from, to);
   return ev.exceptions ? occ.filter(o => !ev.exceptions[o.occDate]) : occ;
 }
+// Dates are counted in whole calendar days, so summer/winter time never moves an event to another day
+const dayNo  = d => Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
+const dayStr = n => { const d = new Date(n * 86400000); return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}-${String(d.getUTCDate()).padStart(2,'0')}`; };
 function _getOccurrences(ev, from, to) {
-  const base   = pd(ev.date);
-  const fromD  = (from instanceof Date) ? from : pd(from);
-  let   toD    = (to   instanceof Date) ? to   : pd(to);
+  if (!ev || !ev.date) return [];
+  const base = dayNo(pd(ev.date));
+  const f    = dayNo((from instanceof Date) ? from : pd(from));
+  let   t    = dayNo((to   instanceof Date) ? to   : pd(to));
   const results = [];
+  const push = n => results.push({...ev, occDate: dayStr(n)});
 
   if (!ev.repeat || ev.repeat === 'none') {
-    if (base >= fromD && base <= toD) results.push({...ev, occDate: ev.date});
+    if (base >= f && base <= t) push(base);
     return results;
   }
+  if (ev.endDate) t = Math.min(t, dayNo(pd(ev.endDate)));
 
-  // 'range' = daily from date to endDate
+  // 'range' = every day from date to endDate
   if (ev.repeat === 'range') {
     if (!ev.endDate) return results;
-    const rangeEnd = pd(ev.endDate);
-    const capTo = rangeEnd < toD ? rangeEnd : toD;
-    let cur = base < fromD ? new Date(fromD) : new Date(base);
-    let guard = 0;
-    while (cur <= capTo && guard++ < 400) {
-      results.push({...ev, occDate: ds(cur)});
-      cur = new Date(cur.getTime() + 86400000);
+    for (let n = Math.max(base, f), g = 0; n <= t && g < 400; n++, g++) push(n);
+    return results;
+  }
+
+  if (ev.repeat === 'monthly') {
+    const b = pd(ev.date), bd = b.getDate();
+    for (let k = 0, g = 0; g < 2000; k++, g++) {
+      const y = b.getFullYear(), m = b.getMonth() + k;
+      const last = new Date(y, m + 1, 0).getDate();          // short month: last day
+      const n = dayNo(new Date(y, m, Math.min(bd, last)));
+      if (n > t) break;
+      if (n >= f) push(n);
     }
     return results;
   }
 
-  // Advance to first occurrence >= fromD
-  let cur = new Date(base);
-  if (cur < fromD) {
-    const diffDays = Math.ceil((fromD - cur) / 86400000);
-    if (ev.repeat === 'daily') {
-      cur = new Date(cur.getTime() + diffDays * 86400000);
-    } else if (ev.repeat === 'weekly') {
-      cur = new Date(cur.getTime() + Math.ceil(diffDays/7)*7*86400000);
-    } else if (ev.repeat === 'monthly') {
-      while (cur < fromD) cur.setMonth(cur.getMonth()+1);
-    } else if (ev.repeat === 'custom') {
-      const n = ev.customDays || 7;
-      cur = new Date(cur.getTime() + Math.ceil(diffDays/n)*n*86400000);
-    }
-  }
-
-  // Cap at event's own endDate if set
-  const evEnd = ev.endDate ? pd(ev.endDate) : null;
-  if (evEnd && evEnd < toD) toD = evEnd;
-
-  let guard = 0;
-  while (cur <= toD && guard++ < 400) {
-    results.push({...ev, occDate: ds(cur)});
-    if      (ev.repeat === 'daily')   cur = new Date(cur.getTime() + 86400000);
-    else if (ev.repeat === 'weekly')  cur = new Date(cur.getTime() + 7*86400000);
-    else if (ev.repeat === 'monthly') { cur = new Date(cur); cur.setMonth(cur.getMonth()+1); }
-    else if (ev.repeat === 'custom')  cur = new Date(cur.getTime() + (ev.customDays||7)*86400000);
-    else break;
-  }
+  const step = ev.repeat === 'daily' ? 1 : ev.repeat === 'weekly' ? 7
+             : ev.repeat === 'custom' ? Math.max(1, Number(ev.customDays) || 7) : 0;
+  if (!step) return results;
+  let n = base < f ? base + Math.ceil((f - base) / step) * step : base;
+  for (let g = 0; n <= t && g < 400; n += step, g++) push(n);
   return results;
 }
 

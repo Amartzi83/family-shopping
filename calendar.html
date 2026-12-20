@@ -402,13 +402,15 @@ function blankF() {
 // ══════════════════════════════════════════
 // ── OFFLINE: a copy of the calendar on the phone + a queue of changes made without reception ──
 const CAL_CACHE_KEY = "fcal-cache-v1", CAL_OUTBOX_KEY = "fcal-outbox-v1";
-let CAL_RAW = {}, CAL_OUTBOX = [];
+let CAL_RAW = {}, CAL_OUTBOX = [], CAL_DELETED = {};
+try { CAL_DELETED = JSON.parse(localStorage.getItem("fcal-deleted-v1") || "{}") || {}; } catch(e) {}
+const evKeyOf = path => (String(path).match(/^calendar\/events\/([^/]+)/) || [])[1];
 try { const c = JSON.parse(localStorage.getItem(CAL_CACHE_KEY) || "null"); if (c) { CAL_RAW = c.events || {}; S.lastSync = c.at || 0; } } catch(e) {}
 try { CAL_OUTBOX = JSON.parse(localStorage.getItem(CAL_OUTBOX_KEY) || "[]") || []; } catch(e) { CAL_OUTBOX = []; }
 function calSaveCache() { try { localStorage.setItem(CAL_CACHE_KEY, JSON.stringify({ events: CAL_RAW, at: S.lastSync || 0 })); } catch(e) {} }
 function calSaveOutbox() { try { localStorage.setItem(CAL_OUTBOX_KEY, JSON.stringify(CAL_OUTBOX)); } catch(e) {} }
 function calRebuild() {
-  S.events = Object.entries(CAL_RAW || {}).filter(([k,v]) => v && typeof v === "object").map(([k,v]) => ({...v, _k:k}));
+  S.events = Object.entries(CAL_RAW || {}).filter(([k,v]) => v && typeof v === "object" && v.date && !CAL_DELETED[k]).map(([k,v]) => ({...v, _k:k}));
   window.__ev = {};
   S.events.forEach(ev => { window.__ev[ev._k] = ev; });
 }
@@ -431,6 +433,12 @@ function calSend(op) {
   return p.then(() => { CAL_OUTBOX = CAL_OUTBOX.filter(x => x.id !== op.id); calSaveOutbox(); render(); }).catch(e => console.warn("sync", e));
 }
 function calWrite(op) {
+  const k = evKeyOf(op.path);
+  if (op.type === "remove" && k && op.path === `calendar/events/${k}`) {
+    CAL_DELETED[k] = Date.now();
+    try { localStorage.setItem("fcal-deleted-v1", JSON.stringify(CAL_DELETED)); } catch(e) {}
+    db.ref(`calendar/deleted/${k}`).set(Date.now()).catch(() => {});
+  }
   op.val = op.val === undefined ? op.val : JSON.parse(JSON.stringify(op.val));
   op.id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   CAL_OUTBOX.push(op); calSaveOutbox();
@@ -447,9 +455,28 @@ if (localStorage.getItem(CAL_CACHE_KEY)) { calRebuild(); S.loaded = true; }
 
 function startListeners() {
   // Resend changes made offline in an earlier session (safe to repeat)
-  CAL_OUTBOX.forEach(calSend);
+  // Changes saved on the phone are resent only after the server copy arrives, and never
+  // onto an event that was deleted meanwhile (that used to bring deleted events back)
+  let resent = false;
+  db.ref("calendar/deleted").on("value", snap => {
+    CAL_DELETED = Object.assign({}, snap.val() || {}, Object.fromEntries(Object.entries(CAL_DELETED).filter(([k, t]) => Date.now() - t < 864e5)));
+    try { localStorage.setItem("fcal-deleted-v1", JSON.stringify(CAL_DELETED)); } catch(e) {}
+    calRebuild(); render();
+  });
   db.ref("calendar/events").on("value", snap => {
     CAL_RAW = snap.val() || {};
+    if (!resent) {
+      resent = true;
+      CAL_OUTBOX = CAL_OUTBOX.filter(op => {
+        const k = evKeyOf(op.path);
+        if (!k) return true;
+        if (CAL_DELETED[k]) return false;
+        if (op.type !== "set" || op.path !== `calendar/events/${k}`) return !!CAL_RAW[k] || op.type === "remove";
+        return true;
+      });
+      calSaveOutbox();
+      CAL_OUTBOX.forEach(op => { calApplyLocal(op); calSend(op); });
+    }
     S.lastSync = Date.now();
     calSaveCache();
     calRebuild();
@@ -533,7 +560,11 @@ function applySeriesChoice(scope) {
 
   if (a.action === 'delete') {
     if (scope === 'one') { ref.child(`exceptions/${a.occ}`).set(true); toast("🗑 האירוע הזה נמחק (שאר הסדרה נשארה)"); }
-    else { ref.remove(); toast("🗑 כל הסדרה נמחקה"); }
+    else {
+      ref.remove();
+      S.events.filter(e => e.seriesKey === a.key).forEach(e => calRemove(`calendar/events/${e._k}`));
+      toast("🗑 כל הסדרה נמחקה");
+    }
   } else if (scope === 'one') {
     // Skip this date in the series and save the changes as a one-time event
     ref.child(`exceptions/${a.occ}`).set(true);
@@ -1115,6 +1146,22 @@ function renderUpcoming(isDk) {
   return h;
 }
 
+// Exact copies of the same event (same title, day, time, repeat and people)
+function findDuplicates() {
+  const seen = {}, dups = [];
+  for (const ev of [...S.events].sort((a,b) => a._k.localeCompare(b._k))) {
+    const sig = JSON.stringify([(ev.title||'').trim(), ev.date, ev.allDay ? '' : (ev.time||''), ev.repeat||'none', ev.customDays||'', ev.endDate||'', [...(ev.members||[])].sort()]);
+    if (seen[sig]) dups.push(ev); else seen[sig] = ev;
+  }
+  return dups;
+}
+function cleanDuplicates() {
+  const d = findDuplicates();
+  if (!d.length || !confirm(`למחוק ${d.length} אירועים כפולים? יישאר עותק אחד מכל אירוע.`)) return;
+  d.forEach(ev => calRemove(`calendar/events/${ev._k}`));
+  toast(`🧹 נמחקו ${d.length} כפולים`);
+}
+
 // ── All events view: history above, opens at today ──
 function renderAll(isDk) {
   const q = S.searchQ.trim().toLowerCase();
@@ -1140,6 +1187,8 @@ function renderAll(isDk) {
   const dates = Object.keys(groups).sort();
   const past = dates.filter(d => d < todStr).length;
   let h = `<div class="section">`;
+  const dupN = findDuplicates().length;
+  if (dupN) h += `<button onclick="cleanDuplicates()" style="width:100%;border:none;border-radius:12px;padding:10px;margin-bottom:8px;font-family:inherit;font-size:13px;font-weight:700;background:#fef3c7;color:#92400e;">🧹 נמצאו ${dupN} אירועים כפולים — לחץ לניקוי</button>`;
   h += `<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;padding:2px 2px 6px;">
     <span style="font-size:12px;color:#94a3b8;">${past ? `⬆️ גלול למעלה להיסטוריה (${past} ימים)` : ''}</span>
     <button onclick="jumpToToday()" style="border:none;border-radius:20px;padding:6px 12px;font-family:inherit;font-size:12px;font-weight:700;background:#6366f1;color:white;">📍 היום</button>

@@ -38,7 +38,10 @@ function occursOn(ev, dateString) {
   const diff   = Math.round((target - base) / 86400000);
 
   if (ev.repeat === 'weekly')  return diff % 7 === 0;
-  if (ev.repeat === 'monthly') return base.getDate() === target.getDate();
+  if (ev.repeat === 'monthly') {
+    const last = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+    return Math.min(base.getDate(), last) === target.getDate(); // the 31st falls on the last day of short months
+  }
   if (ev.repeat === 'custom')  return diff % (ev.customDays || 7) === 0;
   return false;
 }
@@ -47,7 +50,7 @@ const db        = admin.database();
 const messaging = admin.messaging();
 
 // Live listeners keep a synced local copy, so polling every 30s costs only the diffs
-const cache = { events: {}, tokens: {}, sent: {} };
+const cache = { events: {}, tokens: {}, sent: {}, deleted: {} };
 function watch(path, key) {
   return new Promise(resolve => {
     db.ref(path).on('value', snap => { cache[key] = snap.val() || {}; resolve(); });
@@ -70,6 +73,7 @@ async function checkReminders() {
   const checkDates = [israelDateStr(now), israelDateStr(now + 86400000)];
 
   for (const [evKey, ev] of Object.entries(events)) {
+    if (cache.deleted[evKey] || !ev || !ev.date) continue; // deleted in the app
     if (ev.allDay || !ev.time || !ev.members) continue;
 
     for (const dateString of checkDates) {
@@ -153,6 +157,7 @@ async function checkReminders() {
 async function main() {
   await Promise.all([
     watch('calendar/events', 'events'),
+    watch('calendar/deleted', 'deleted'),
     watch('fcm_tokens', 'tokens'),
     watch('sent_notifs', 'sent'),
   ]);

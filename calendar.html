@@ -278,7 +278,7 @@ const REPEATS = [
 const _today = new Date();
 let S = {
   me:           localStorage.getItem("fcal-me") || "",
-  clock12:      localStorage.getItem("fcal-clock") === "12",
+  clock12:      false, // 24-hour clock only
   connected:    false,
   loaded:       false,
   events:       [],
@@ -1170,9 +1170,7 @@ function renderForm(isDk) {
     </div>
 
     <div class="fg">
-      <div class="flbl">שעה
-        <span class="clock-tg"><button class="${S.clock12?'':'on'}" onclick="setClock(false)">24 שעות</button><button class="${S.clock12?'on':''}" onclick="setClock(true)">12 שעות</button></span>
-      </div>
+      <div class="flbl">שעה</div>
       ${renderTimePick(iBg, iBd, iC)}
     </div>
 

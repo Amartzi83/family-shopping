@@ -391,16 +391,65 @@ function blankF() {
 // ══════════════════════════════════════════
 // FIREBASE
 // ══════════════════════════════════════════
+// ── OFFLINE: a copy of the calendar on the phone + a queue of changes made without reception ──
+const CAL_CACHE_KEY = "fcal-cache-v1", CAL_OUTBOX_KEY = "fcal-outbox-v1";
+let CAL_RAW = {}, CAL_OUTBOX = [];
+try { const c = JSON.parse(localStorage.getItem(CAL_CACHE_KEY) || "null"); if (c) { CAL_RAW = c.events || {}; S.lastSync = c.at || 0; } } catch(e) {}
+try { CAL_OUTBOX = JSON.parse(localStorage.getItem(CAL_OUTBOX_KEY) || "[]") || []; } catch(e) { CAL_OUTBOX = []; }
+function calSaveCache() { try { localStorage.setItem(CAL_CACHE_KEY, JSON.stringify({ events: CAL_RAW, at: S.lastSync || 0 })); } catch(e) {} }
+function calSaveOutbox() { try { localStorage.setItem(CAL_OUTBOX_KEY, JSON.stringify(CAL_OUTBOX)); } catch(e) {} }
+function calRebuild() {
+  S.events = Object.entries(CAL_RAW || {}).filter(([k,v]) => v && typeof v === "object").map(([k,v]) => ({...v, _k:k}));
+  window.__ev = {};
+  S.events.forEach(ev => { window.__ev[ev._k] = ev; });
+}
+function calSetPath(path, val) {
+  const parts = path.replace(/^calendar\/events\/?/, "").split("/").filter(Boolean);
+  if (!parts.length) return;
+  let o = CAL_RAW;
+  for (let i = 0; i < parts.length - 1; i++) { if (!o[parts[i]] || typeof o[parts[i]] !== "object") o[parts[i]] = {}; o = o[parts[i]]; }
+  const last = parts[parts.length - 1];
+  if (val === null || val === undefined) delete o[last]; else o[last] = JSON.parse(JSON.stringify(val));
+}
+function calApplyLocal(op) {
+  if (op.type === "set") calSetPath(op.path, op.val);
+  else if (op.type === "remove") calSetPath(op.path, null);
+  else if (op.type === "update") Object.entries(op.val).forEach(([k,v]) => calSetPath(op.path + "/" + k, v));
+}
+function calSend(op) {
+  const ref = db.ref(op.path);
+  const p = op.type === "set" ? ref.set(op.val) : op.type === "update" ? ref.update(op.val) : ref.remove();
+  return p.then(() => { CAL_OUTBOX = CAL_OUTBOX.filter(x => x.id !== op.id); calSaveOutbox(); render(); }).catch(e => console.warn("sync", e));
+}
+function calWrite(op) {
+  op.val = op.val === undefined ? op.val : JSON.parse(JSON.stringify(op.val));
+  op.id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  CAL_OUTBOX.push(op); calSaveOutbox();
+  calApplyLocal(op); calSaveCache(); calRebuild(); render();
+  return calSend(op);
+}
+function calSet(path, val)    { return calWrite({ type:"set", path, val }); }
+function calUpdate(path, val) { return calWrite({ type:"update", path, val }); }
+function calRemove(path)      { return calWrite({ type:"remove", path }); }
+function calPush(path, val)   { return calSet(path + "/" + db.ref(path).push().key, val); }
+
+// Show the saved copy at once, even with no reception
+if (localStorage.getItem(CAL_CACHE_KEY)) { calRebuild(); S.loaded = true; }
+
 function startListeners() {
+  // Resend changes made offline in an earlier session (safe to repeat)
+  CAL_OUTBOX.forEach(calSend);
   db.ref("calendar/events").on("value", snap => {
-    const d = snap.val() || {};
-    S.events = Object.entries(d).map(([k,v]) => ({...v, _k:k}));
-    // Rebuild lookup map
-    window.__ev = {};
-    S.events.forEach(ev => { window.__ev[ev._k] = ev; });
+    CAL_RAW = snap.val() || {};
+    S.lastSync = Date.now();
+    calSaveCache();
+    calRebuild();
     S.loaded = true;
     render();
   });
+  // Reconnect fast when reception comes back or the app is reopened
+  window.addEventListener("online", () => db.goOnline());
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) { db.goOffline(); db.goOnline(); } });
   db.ref(".info/connected").on("value", snap => {
     S.connected = snap.val() === true;
     render();
@@ -437,10 +486,10 @@ function saveEvent() {
   }
 
   if (S.editKey) {
-    db.ref(`calendar/events/${S.editKey}`).update(ev);
+    calUpdate(`calendar/events/${S.editKey}`, ev);
     toast("✅ האירוע עודכן");
   } else {
-    db.ref("calendar/events").push(ev);
+    calPush("calendar/events", ev);
     toast("✅ האירוע נוסף");
   }
 
@@ -456,7 +505,7 @@ function deleteEvent(key, occDate) {
     render();
     return;
   }
-  db.ref(`calendar/events/${key}`).remove();
+  calRemove(`calendar/events/${key}`);
   S.showForm = false;
   S.editKey  = null;
   toast("🗑 נמחק");
@@ -469,7 +518,8 @@ function applySeriesChoice(scope) {
   S.seriesAsk = null;
   if (!a || scope === 'cancel') { render(); return; }
   const series = window.__ev[a.key];
-  const ref = db.ref(`calendar/events/${a.key}`);
+  const base = `calendar/events/${a.key}`;
+  const ref = { child: c => ({ set: v => calSet(base + "/" + c, v) }), remove: () => calRemove(base), update: v => calUpdate(base, v) };
 
   if (a.action === 'delete') {
     if (scope === 'one') { ref.child(`exceptions/${a.occ}`).set(true); toast("🗑 האירוע הזה נמחק (שאר הסדרה נשארה)"); }
@@ -477,7 +527,7 @@ function applySeriesChoice(scope) {
   } else if (scope === 'one') {
     // Skip this date in the series and save the changes as a one-time event
     ref.child(`exceptions/${a.occ}`).set(true);
-    db.ref("calendar/events").push({ ...a.ev, repeat:'none', endDate:null, customDays:null, seriesKey:a.key });
+    calPush("calendar/events", { ...a.ev, repeat:'none', endDate:null, customDays:null, seriesKey:a.key });
     toast("✅ רק האירוע הזה עודכן");
   } else {
     // Whole series: keep the series start; if the date was moved, shift the whole series by the same days
@@ -857,6 +907,7 @@ function render() {
       </div>
       <div class="header-title">יומן משפחתי
         <span class="sync-dot ${S.connected?'on':'off'}" style="margin-right:4px;"></span>
+        ${!S.connected ? `<div style="font-size:11px;font-weight:500;opacity:.75;">אופליין${CAL_OUTBOX.length?` · ${CAL_OUTBOX.length} שינויים ממתינים`:""}${S.lastSync?` · עודכן ${new Date(S.lastSync).toLocaleString("he-IL",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}`:""}</div>` : (CAL_OUTBOX.length ? `<div style="font-size:11px;opacity:.75;">מסנכרן…</div>` : "")}
       </div>
       <button class="header-icon-btn" onclick="toggleDark()">${isDk?"☀️":"🌙"}</button>
     </div>
@@ -1272,6 +1323,7 @@ document.addEventListener('click', async function once() {
 
 startListeners();
 render();
+if ("serviceWorker" in navigator) { navigator.serviceWorker.register("./firebase-messaging-sw.js").catch(() => {}); }
 </script>
 </body>
 </html>

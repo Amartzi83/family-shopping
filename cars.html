@@ -547,7 +547,7 @@ let RAW = {};               // node → value, as in Firebase
 let OUTBOX = [];            // changes not yet sent
 let PENDING_UPLOADS = [];   // files saved on the phone, not yet uploaded
 let connected = false, serverLoaded = 0, backups = null;
-const MAX_FILE = 15 * 1024 * 1024;
+const MAX_FILE = 10 * 1024 * 1024;
 const BACKUP_EVERY = 7 * 86400000, BACKUP_KEEP = 8;
 
 let _idb = null;
@@ -612,16 +612,48 @@ function carsUpdate(path, val) { return writeOp({ type:'update', path, val }); }
 function carsRemove(path)      { return writeOp({ type:'remove', path }); }
 function carsPush(path, val)   { const key = db.ref(path).push().key; carsSet(path + '/' + key, val); return { key }; }
 
-// ── Files: kept on the phone, and uploaded to the family's storage ──
+// ── Files: kept on the phone, and saved in the family database (cars_files) ──
+// Firebase Storage is not used: it needs a paid plan. Photos are shrunk first.
+const CHUNK = 700000;
+async function compressImage(blob, maxSide = 1600, q = 0.75) {
+  if (!/^image\/(jpeg|png|webp|heic|heif)/i.test(blob.type || '')) return blob;
+  try {
+    const bmp = await createImageBitmap(blob);
+    const k = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    const out = await new Promise(r => c.toBlob(r, 'image/jpeg', q));
+    return out && out.size < blob.size ? out : blob;
+  } catch(e) { return blob; }
+}
+function blobToDataUrl(b) {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(b); });
+}
+async function dbPutFile(fid, blob) {
+  const small = await compressImage(blob);
+  const data = await blobToDataUrl(small);
+  const n = Math.ceil(data.length / CHUNK);
+  for (let i = 0; i < n; i++) await db.ref(`cars_files/${fid}/parts/${String(i).padStart(3, '0')}`).set(data.slice(i * CHUNK, (i + 1) * CHUNK));
+  await db.ref(`cars_files/${fid}/meta`).set({ type: small.type || '', n, size: small.size, at: Date.now() });
+}
+async function dbGetFile(fid) {
+  const snap = await db.ref(`cars_files/${fid}`).once('value');
+  const v = snap.val();
+  if (!v || !v.parts || !v.meta) return null;
+  const data = Object.keys(v.parts).sort().map(k => v.parts[k]).join('');
+  return await (await fetch(data)).blob();
+}
+function dbDelFile(fid) { try { db.ref(`cars_files/${fid}`).remove().catch(() => {}); } catch(e) {} }
 function safeName(n) { return String(n || 'file').replace(/[^\w.\-\u0590-\u05FF]+/g, '_').slice(-80); }
 async function attachFiles(recordPath, fileList) {
   const files = [...(fileList || [])];
   for (const f of files) {
-    if (f.size > MAX_FILE) { toast(`❌ ${f.name} גדול מ-15MB`); continue; }
+    if (f.size > MAX_FILE) { toast(`❌ ${f.name} גדול מ-10MB`); continue; }
     const fid = db.ref('x').push().key;
     await idbPut('files', fid, f);
     carsSet(`${recordPath}/files/${fid}`, { name: f.name, type: f.type || '', size: f.size, uploadedAt: Date.now(), pending: true });
-    PENDING_UPLOADS.push({ fid, recordPath, storagePath: `cars/receipts/${fid}_${safeName(f.name)}` });
+    PENDING_UPLOADS.push({ fid, entryPath: `${recordPath}/files/${fid}` });
   }
   await idbPut('kv', 'pendingUploads', PENDING_UPLOADS);
   if (files.length) toast(navigator.onLine ? '⏳ מעלה קבצים...' : '📴 הקבצים נשמרו בטלפון ויעלו כשתהיה קליטה');
@@ -636,22 +668,26 @@ async function uploadPending() {
     for (const u of [...PENDING_UPLOADS]) {
       const blob = await idbGet('files', u.fid);
       if (!blob) { PENDING_UPLOADS = PENDING_UPLOADS.filter(x => x.fid !== u.fid); continue; }
+      const entryPath = u.entryPath || `${u.recordPath}/files/${u.fid}`;
       try {
-        const ref = firebase.storage().ref(u.storagePath);
-        await ref.put(blob);
-        const url = await ref.getDownloadURL();
-        const entry = getAt(`${u.recordPath}/files/${u.fid}`);
-        if (entry) carsUpdate(`${u.recordPath}/files/${u.fid}`, { url, path: u.storagePath, pending: null });
+        await dbPutFile(u.fid, blob);
+        if (getAt(entryPath)) carsUpdate(entryPath, { db: true, pending: null });
+        else dbDelFile(u.fid);
         PENDING_UPLOADS = PENDING_UPLOADS.filter(x => x.fid !== u.fid);
         await idbPut('kv', 'pendingUploads', PENDING_UPLOADS);
-      } catch(e) { console.warn('upload', e); break; }
+      } catch(e) { console.warn('upload', e); toast('⚠️ הקובץ שמור בטלפון, יעלה בהמשך'); break; }
     }
   } finally { _uploading = false; refreshOpenModal(); }
 }
 function getAt(path) { return path.split('/').filter(Boolean).reduce((o, k) => (o == null ? undefined : o[k]), RAW); }
-async function openFile(recordPath, fid) {
-  const entry = getAt(`${recordPath}/files/${fid}`) || {};
+function openFile(recordPath, fid) { return openFileAt(`${recordPath}/files/${fid}`, fid); }
+async function openFileAt(entryPath, fid) {
+  const entry = getAt(entryPath) || {};
   let blob = await idbGet('files', fid);
+  if (!blob && entry.db) {
+    toast('⏳ טוען קובץ...');
+    try { blob = await dbGetFile(fid); if (blob) idbPut('files', fid, blob); } catch(e) {}
+  }
   if (!blob && entry.url) {
     try { const r = await fetch(entry.url); if (r.ok) { blob = await r.blob(); idbPut('files', fid, blob); } } catch(e) {}
     if (!blob) { window.open(entry.url, '_blank'); return; }
@@ -666,7 +702,7 @@ async function openFile(recordPath, fid) {
 function removeFile(recordPath, fid) {
   if (!confirm('למחוק את הקובץ?')) return;
   const entry = getAt(`${recordPath}/files/${fid}`) || {};
-  if (entry.path) { try { firebase.storage().ref(entry.path).delete().catch(() => {}); } catch(e) {} }
+  if (entry.db) dbDelFile(fid);
   idbDel('files', fid);
   PENDING_UPLOADS = PENDING_UPLOADS.filter(x => x.fid !== fid); idbPut('kv', 'pendingUploads', PENDING_UPLOADS);
   carsRemove(`${recordPath}/files/${fid}`);
@@ -1246,7 +1282,8 @@ function openMaintModal(key, label) {
       ${carDocEntries.map(([id, d]) => `
         <div class="doc-item">
           <span style="font-size:20px">📄</span>
-          <a class="doc-name" href="${esc(d.url)}" target="_blank" onclick="event.stopPropagation()">${esc(d.name)}</a>
+          ${d.url ? `<a class="doc-name" href="${esc(d.url)}" target="_blank" onclick="event.stopPropagation()">${esc(d.name)}</a>`
+            : `<a class="doc-name" href="#" onclick="event.preventDefault();event.stopPropagation();openFileAt('cars_docs/${selCarId}/${key}/${id}','${id}')">${esc(d.name)}${d.pending ? ' ⏳' : ''}</a>`}
           <button class="doc-del" onclick="deleteDoc('${key}','${id}','${esc(d.path||'')}')">🗑️</button>
         </div>`).join('')}
       <button class="doc-upload-btn" id="doc-upload-btn-${key}" onclick="triggerFileUpload('${key}')">
@@ -1646,30 +1683,15 @@ async function handleCarPhotoUpload(input) {
   toast('⏳ מעלה תמונה...');
 
   try {
-    const storage = firebase.storage();
-
-    // Delete old photo if exists
-    const oldPath = (cars[selCarId] || {}).photoPath;
-    if (oldPath) {
-      try { await storage.ref(oldPath).delete(); } catch(e) {}
-    }
-
-    const storePath = `cars/${selCarId}/photo_${Date.now()}`;
-    const storageRef = storage.ref(storePath);
-    const snapshot = await storageRef.put(file);
-    const url = await snapshot.ref.getDownloadURL();
-
-    await carsUpdate(`cars/${selCarId}`, { photoUrl: url, photoPath: storePath });
+    const small = await compressImage(file, 900, 0.7);
+    const url = await blobToDataUrl(small);
+    await carsUpdate(`cars/${selCarId}`, { photoUrl: url, photoPath: null });
     if (btn) btn.textContent = '📷';
     toast('✅ תמונת הרכב עודכנה בהצלחה');
   } catch(e) {
     console.error('Photo upload error:', e);
     if (btn) btn.textContent = '📷';
-    if (e.code === 'storage/unauthorized') {
-      toast('❌ אין הרשאה — עדכן חוקי Firebase Storage ל-allow read, write: if true');
-    } else {
-      toast('❌ שגיאה: ' + (e.message || e.code || 'לא ידוע'));
-    }
+    toast('❌ שגיאה: ' + (e.message || e.code || 'לא ידוע'));
   }
   input.value = '';
 }
@@ -1697,36 +1719,31 @@ function triggerFileUpload(key) {
 }
 
 async function handleFileUpload(input) {
-  const file = input.files[0];
-  if (!file || !uploadingKey || !selCarId) return;
-  const key = uploadingKey;
-  const btn = document.getElementById('doc-upload-btn-' + key);
-  if (btn) btn.textContent = '⏳ מעלה...';
-  try {
-    const storage = firebase.storage();
-    const path = `cars/${selCarId}/${key}/${Date.now()}_${file.name}`;
-    const ref = storage.ref(path);
-    await ref.put(file);
-    const url = await ref.getDownloadURL();
-    carsPush(`cars_docs/${selCarId}/${key}`, {
-      name: file.name, url, path, uploadedAt: Date.now(),
-    });
-    toast('✅ המסמך הועלה בהצלחה');
-  } catch(e) {
-    console.error('Doc upload error:', e);
-    if (e.code === 'storage/unauthorized') {
-      toast('❌ אין הרשאה — עדכן חוקי Firebase Storage');
-    } else {
-      toast('❌ שגיאה: ' + (e.message || e.code || 'לא ידוע'));
-    }
-    if (btn) btn.innerHTML = '📎 העלה מסמך / קובץ';
+  const files = [...(input.files || [])];
+  if (!files.length || !uploadingKey || !selCarId) return;
+  const key = uploadingKey, car = selCarId;
+  for (const f of files) {
+    if (f.size > MAX_FILE) { toast(`❌ ${f.name} גדול מ-10MB`); continue; }
+    const fid = db.ref('x').push().key;
+    await idbPut('files', fid, f);
+    carsSet(`cars_docs/${car}/${key}/${fid}`, { name: f.name, type: f.type || '', size: f.size, uploadedAt: Date.now(), pending: true });
+    PENDING_UPLOADS.push({ fid, entryPath: `cars_docs/${car}/${key}/${fid}` });
   }
+  await idbPut('kv', 'pendingUploads', PENDING_UPLOADS);
+  toast(navigator.onLine ? '⏳ מעלה...' : '📴 נשמר בטלפון ויעלה כשתהיה קליטה');
   input.value = '';
+  const item = MAINT_ITEMS.find(i => i.key === key);
+  if (item && !document.getElementById('m-done')) openMaintModal(key, item.label);
+  await uploadPending();
+  toast('✅ המסמך נשמר');
 }
 
 function deleteDoc(key, docId, path) {
   if (!confirm('למחוק מסמך זה?')) return;
-  if (path) { try { firebase.storage().ref(path).delete(); } catch(e) {} }
+  const d = getAt(`cars_docs/${selCarId}/${key}/${docId}`) || {};
+  if (d.db) dbDelFile(docId);
+  idbDel('files', docId);
+  PENDING_UPLOADS = PENDING_UPLOADS.filter(x => x.fid !== docId); idbPut('kv', 'pendingUploads', PENDING_UPLOADS);
   carsRemove(`cars_docs/${selCarId}/${key}/${docId}`);
   const item = MAINT_ITEMS.find(i => i.key === key);
   if (item) openMaintModal(key, item.label);

@@ -52,13 +52,14 @@ self.addEventListener('notificationclick', event => {
 // Offline cache: the family app opens and the shopping list works with no reception.
 // Pages: network first (4s), fall back to the saved copy. Firebase SDK/fonts/icons: saved copy first.
 // ============================================
-const OFFLINE_CACHE = 'family-offline-v2';
-const OFFLINE_PAGES = ['./', './index.html', './home.html', './shopping.html', './calendar.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
+const OFFLINE_CACHE = 'family-offline-v3';
+const OFFLINE_PAGES = ['./', './index.html', './home.html', './shopping.html', './calendar.html', './cars.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 const OFFLINE_SDK = [
   'https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js',
   'https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js',
   'https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js',
-  'https://www.gstatic.com/firebasejs/9.23.0/firebase-messaging-compat.js'
+  'https://www.gstatic.com/firebasejs/9.23.0/firebase-messaging-compat.js',
+  'https://www.gstatic.com/firebasejs/9.23.0/firebase-storage-compat.js'
 ];
 
 self.addEventListener('install', event => {

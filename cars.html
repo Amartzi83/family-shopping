@@ -195,6 +195,25 @@ input,select,textarea{font-family:inherit}
 .exp-date{font-size:11px;color:#94a3b8;margin-top:2px}
 .exp-amount{font-size:16px;font-weight:700;color:#1e293b;flex-shrink:0}
 .exp-del{font-size:16px;color:#fca5a5;padding:4px 8px;flex-shrink:0}
+.exp-edit,.hist-edit{font-size:14px;padding:4px 6px;flex-shrink:0;opacity:.75}
+.rec-files{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 4px}
+.rec-file{display:inline-flex;align-items:center;background:#f0fdf9;border:1px solid #99f6e4;border-radius:10px;overflow:hidden}
+.rec-file-open{font-size:12px;color:#0f766e;padding:5px 9px;font-weight:600;font-family:inherit;max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rec-file-del{font-size:12px;color:#ef4444;padding:5px 8px;border-right:1px solid #99f6e4}
+.rec-file-wait{font-size:11px}
+.rec-attach{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:10px;background:#f8fafc;border:2px dashed #99f6e4;border-radius:12px;padding:11px;font-size:13px;color:#0f766e;font-weight:600;cursor:pointer}
+.rec-attach-n{font-size:12px;color:#64748b;font-weight:500}
+.sync-line{margin:8px 16px 0;font-size:12px;color:#64748b;text-align:center}
+.bk-note{font-size:13px;color:#64748b;line-height:1.5;margin-bottom:14px;text-align:center}
+.bk-row{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #f1f5f9}
+.bk-info{flex:1}.bk-date{font-size:14px;font-weight:600;color:#1e293b}.bk-sub{font-size:12px;color:#64748b}
+.bk-restore{font-size:12px;font-weight:600;color:#0f766e;background:#f0fdf9;border:1px solid #99f6e4;border-radius:9px;padding:6px 12px;font-family:inherit}
+body.dark .rec-file{background:#134e4a;border-color:#0f766e}
+body.dark .rec-file-open{color:#5eead4}
+body.dark .rec-attach{background:#1e293b;border-color:#0f766e;color:#5eead4}
+body.dark .bk-date{color:#e2e8f0}
+body.dark .bk-row{border-color:#334155}
+body.dark .bk-restore{background:#134e4a;border-color:#0f766e;color:#5eead4}
 .no-exp{text-align:center;padding:32px 20px;color:#94a3b8;font-size:13px;background:white;border-radius:14px;box-shadow:0 1px 6px rgba(0,0,0,.05)}
 
 /* ── Info tab ── */
@@ -516,65 +535,279 @@ function getHist(carId, key) {
   return entries.sort((a,b) => (b[1].date||'').localeCompare(a[1].date||''));
 }
 
-// ── Firebase ──
-function loadData() {
-  db.ref('cars').on('value', snap => {
-    cars = snap.val() || {};
-    loaded |= 1; render();
+// ══════════════════════════════════════════
+// LOCAL DATABASE ON THE PHONE (IndexedDB): a full copy of the car data and the files,
+// a queue of changes made without reception, and the weekly cloud backup.
+// ══════════════════════════════════════════
+const NODES = ['cars','cars_maint','cars_expenses','cars_hist','cars_docs','cars_notes','car_links_global'];
+let RAW = {};               // node → value, as in Firebase
+let OUTBOX = [];            // changes not yet sent
+let PENDING_UPLOADS = [];   // files saved on the phone, not yet uploaded
+let connected = false, serverLoaded = 0, backups = null;
+const MAX_FILE = 15 * 1024 * 1024;
+const BACKUP_EVERY = 7 * 86400000, BACKUP_KEEP = 8;
+
+let _idb = null;
+function idb() {
+  if (_idb) return _idb;
+  _idb = new Promise((res, rej) => {
+    const r = indexedDB.open('family-cars-db', 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore('kv'); r.result.createObjectStore('files'); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
   });
-  db.ref('cars_maint').on('value', snap => {
-    maint = snap.val() || {};
-    loaded |= 2; render();
-  });
-  db.ref('cars_expenses').on('value', snap => {
-    expenses = snap.val() || {};
-    loaded |= 4; render();
-  });
-  db.ref('cars_hist').on('value', snap => {
-    hist = snap.val() || {};
-    loaded |= 8; render();
-  });
-  db.ref('cars_docs').on('value', snap => {
-    docs = snap.val() || {};
-    if (view === 'detail') renderDetail();
-  });
-  db.ref('cars_notes').on('value', snap => {
-    carNotes = snap.val() || {};
-    if (view === 'detail') renderDetail();
-  });
-  db.ref('car_links_global').on('value', snap => {
-    links = snap.val() || {};
+  return _idb;
+}
+async function idbGet(store, key) {
+  try { const d = await idb(); return await new Promise((res, rej) => { const q = d.transaction(store).objectStore(store).get(key); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); }
+  catch(e) { return undefined; }
+}
+async function idbPut(store, key, val) {
+  try { const d = await idb(); await new Promise((res, rej) => { const t = d.transaction(store, 'readwrite'); t.objectStore(store).put(val, key); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
+  catch(e) { console.warn('idb', e); }
+}
+async function idbDel(store, key) {
+  try { const d = await idb(); await new Promise(res => { const t = d.transaction(store, 'readwrite'); t.objectStore(store).delete(key); t.oncomplete = res; t.onerror = res; }); } catch(e) {}
+}
+
+function syncGlobals() {
+  cars = RAW.cars || {}; maint = RAW.cars_maint || {}; expenses = RAW.cars_expenses || {};
+  hist = RAW.cars_hist || {}; docs = RAW.cars_docs || {}; carNotes = RAW.cars_notes || {}; links = RAW.car_links_global || {};
+}
+let _saveT = null;
+function saveSnapshot() {
+  clearTimeout(_saveT);
+  _saveT = setTimeout(() => idbPut('kv', 'snapshot', { data: RAW, at: Date.now() }), 400);
+}
+function setPath(path, val) {
+  const parts = path.split('/').filter(Boolean);
+  let o = RAW;
+  for (let i = 0; i < parts.length - 1; i++) { if (!o[parts[i]] || typeof o[parts[i]] !== 'object') o[parts[i]] = {}; o = o[parts[i]]; }
+  const last = parts[parts.length - 1];
+  if (val === null || val === undefined) delete o[last]; else o[last] = JSON.parse(JSON.stringify(val));
+}
+function applyLocal(op) {
+  if (op.type === 'set') setPath(op.path, op.val);
+  else if (op.type === 'remove') setPath(op.path, null);
+  else Object.entries(op.val).forEach(([k, v]) => setPath(op.path + '/' + k, v));
+}
+function sendOp(op) {
+  const ref = db.ref(op.path);
+  const p = op.type === 'set' ? ref.set(op.val) : op.type === 'update' ? ref.update(op.val) : ref.remove();
+  return p.then(() => { OUTBOX = OUTBOX.filter(x => x.id !== op.id); idbPut('kv', 'outbox', OUTBOX); if (view === 'list') renderList(); })
+          .catch(e => console.warn('sync', e));
+}
+function writeOp(op) {
+  if (op.val !== undefined) op.val = JSON.parse(JSON.stringify(op.val));
+  op.id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  OUTBOX.push(op); idbPut('kv', 'outbox', OUTBOX);
+  applyLocal(op); syncGlobals(); saveSnapshot(); render();
+  return sendOp(op);
+}
+function carsSet(path, val)    { return writeOp({ type:'set', path, val }); }
+function carsUpdate(path, val) { return writeOp({ type:'update', path, val }); }
+function carsRemove(path)      { return writeOp({ type:'remove', path }); }
+function carsPush(path, val)   { const key = db.ref(path).push().key; carsSet(path + '/' + key, val); return { key }; }
+
+// ── Files: kept on the phone, and uploaded to the family's storage ──
+function safeName(n) { return String(n || 'file').replace(/[^\w.\-\u0590-\u05FF]+/g, '_').slice(-80); }
+async function attachFiles(recordPath, fileList) {
+  const files = [...(fileList || [])];
+  for (const f of files) {
+    if (f.size > MAX_FILE) { toast(`❌ ${f.name} גדול מ-15MB`); continue; }
+    const fid = db.ref('x').push().key;
+    await idbPut('files', fid, f);
+    carsSet(`${recordPath}/files/${fid}`, { name: f.name, type: f.type || '', size: f.size, uploadedAt: Date.now(), pending: true });
+    PENDING_UPLOADS.push({ fid, recordPath, storagePath: `cars/receipts/${fid}_${safeName(f.name)}` });
+  }
+  await idbPut('kv', 'pendingUploads', PENDING_UPLOADS);
+  if (files.length) toast(navigator.onLine ? '⏳ מעלה קבצים...' : '📴 הקבצים נשמרו בטלפון ויעלו כשתהיה קליטה');
+  refreshOpenModal();
+  uploadPending();
+}
+let _uploading = false;
+async function uploadPending() {
+  if (_uploading || !navigator.onLine || !PENDING_UPLOADS.length) return;
+  _uploading = true;
+  try {
+    for (const u of [...PENDING_UPLOADS]) {
+      const blob = await idbGet('files', u.fid);
+      if (!blob) { PENDING_UPLOADS = PENDING_UPLOADS.filter(x => x.fid !== u.fid); continue; }
+      try {
+        const ref = firebase.storage().ref(u.storagePath);
+        await ref.put(blob);
+        const url = await ref.getDownloadURL();
+        const entry = getAt(`${u.recordPath}/files/${u.fid}`);
+        if (entry) carsUpdate(`${u.recordPath}/files/${u.fid}`, { url, path: u.storagePath, pending: null });
+        PENDING_UPLOADS = PENDING_UPLOADS.filter(x => x.fid !== u.fid);
+        await idbPut('kv', 'pendingUploads', PENDING_UPLOADS);
+      } catch(e) { console.warn('upload', e); break; }
+    }
+  } finally { _uploading = false; refreshOpenModal(); }
+}
+function getAt(path) { return path.split('/').filter(Boolean).reduce((o, k) => (o == null ? undefined : o[k]), RAW); }
+async function openFile(recordPath, fid) {
+  const entry = getAt(`${recordPath}/files/${fid}`) || {};
+  let blob = await idbGet('files', fid);
+  if (!blob && entry.url) {
+    try { const r = await fetch(entry.url); if (r.ok) { blob = await r.blob(); idbPut('files', fid, blob); } } catch(e) {}
+    if (!blob) { window.open(entry.url, '_blank'); return; }
+  }
+  if (!blob) { toast('❌ הקובץ לא זמין בטלפון הזה, נסה עם קליטה'); return; }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.target = '_blank'; a.rel = 'noopener';
+  if (!/^(image\/|application\/pdf)/.test(blob.type)) a.download = entry.name || 'file';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+function removeFile(recordPath, fid) {
+  if (!confirm('למחוק את הקובץ?')) return;
+  const entry = getAt(`${recordPath}/files/${fid}`) || {};
+  if (entry.path) { try { firebase.storage().ref(entry.path).delete().catch(() => {}); } catch(e) {} }
+  idbDel('files', fid);
+  PENDING_UPLOADS = PENDING_UPLOADS.filter(x => x.fid !== fid); idbPut('kv', 'pendingUploads', PENDING_UPLOADS);
+  carsRemove(`${recordPath}/files/${fid}`);
+  refreshOpenModal();
+}
+function filesHtml(recordPath, files, editable) {
+  const list = Object.entries(files || {});
+  if (!list.length) return '';
+  return `<div class="rec-files">${list.map(([fid, f]) => `
+    <span class="rec-file">
+      <button class="rec-file-open" onclick="event.stopPropagation();openFile('${recordPath}','${fid}')">${/\.pdf$/i.test(f.name||'') ? '📄' : '🧾'} ${esc(f.name || 'קובץ')}${f.pending ? ' <span class="rec-file-wait">⏳</span>' : ''}</button>
+      ${editable ? `<button class="rec-file-del" onclick="event.stopPropagation();removeFile('${recordPath}','${fid}')" aria-label="מחק קובץ">✕</button>` : ''}
+    </span>`).join('')}</div>`;
+}
+function fileInputHtml(id) {
+  return `<label class="rec-attach">📎 צרף קובץ טיפול / חשבונית
+    <input type="file" id="${id}" multiple accept="image/*,.pdf,.doc,.docx" style="display:none"
+      onchange="this.parentElement.querySelector('.rec-attach-n').textContent=this.files.length?('נבחרו '+this.files.length):''">
+    <span class="rec-attach-n"></span></label>`;
+}
+let _reopen = null;
+// Redraw an open list window (not a form being typed in) after files change
+function refreshOpenModal() { if (_reopen && document.getElementById('modal-overlay') && !_reopen.isForm) _reopen(); }
+
+// ── Weekly backup to the cloud (cars_backups), the last 8 kept ──
+async function loadBackups() {
+  try { const snap = await db.ref('cars_backups_index').once('value'); backups = snap.val() || {}; }
+  catch(e) { backups = null; }
+  return backups;
+}
+function lastBackupAt() { return backups ? Math.max(0, ...Object.values(backups).map(b => b.at || 0)) : 0; }
+async function makeBackup(reason) {
+  if (!connected || (serverLoaded & 127) !== 127) { toast('📴 גיבוי לענן דורש קליטה'); return false; }
+  const at = Date.now(), id = String(at);
+  const data = {}; NODES.forEach(n => { data[n] = RAW[n] || null; });
+  try {
+    await db.ref(`cars_backups/${id}`).set({ at, reason: reason || 'auto', data });
+    await db.ref(`cars_backups_index/${id}`).set({ at, reason: reason || 'auto', cars: Object.keys(RAW.cars || {}).length });
+    await loadBackups();
+    const ids = Object.keys(backups).sort();
+    for (const old of ids.slice(0, Math.max(0, ids.length - BACKUP_KEEP))) {
+      await db.ref(`cars_backups/${old}`).remove(); await db.ref(`cars_backups_index/${old}`).remove();
+    }
+    await loadBackups();
     if (view === 'list') renderList();
+    return true;
+  } catch(e) { console.warn('backup', e); return false; }
+}
+let _backupChecked = false;
+async function autoBackup() {
+  if (_backupChecked || !connected || (serverLoaded & 127) !== 127) return;
+  _backupChecked = true;
+  await loadBackups();
+  if (backups && Date.now() - lastBackupAt() > BACKUP_EVERY) { if (await makeBackup('auto')) toast('☁️ גיבוי שבועי נשמר בענן'); }
+  else if (view === 'list') renderList();
+}
+async function openBackupModal() {
+  if (connected) await loadBackups();
+  const list = Object.entries(backups || {}).sort((a, b) => b[0].localeCompare(a[0]));
+  const fmt = t => new Date(t).toLocaleString('he-IL', { day:'numeric', month:'numeric', year:'2-digit', hour:'2-digit', minute:'2-digit' });
+  makeOverlay(`
+    <button class="modal-close" onclick="closeModal()">✕</button>
+    <div class="modal-title">☁️ גיבוי נתוני הרכבים</div>
+    <div class="bk-note">גיבוי אוטומטי לענן פעם בשבוע. נשמרים ${BACKUP_KEEP} הגיבויים האחרונים. כל הנתונים שמורים גם בטלפון ונפתחים בלי קליטה.</div>
+    <button class="btn-save" onclick="backupNow()">☁️ גבה עכשיו</button>
+    <div class="modal-section">
+      <div class="modal-section-title"><span>גיבויים בענן (${list.length})</span></div>
+      ${!connected && !backups ? '<div class="no-hist">צריך קליטה כדי לראות את הגיבויים</div>' :
+        list.length ? list.map(([id, b]) => `
+          <div class="bk-row">
+            <div class="bk-info"><div class="bk-date">${fmt(b.at)}</div><div class="bk-sub">${b.reason === 'manual' ? 'ידני' : b.reason === 'before-restore' ? 'לפני שחזור' : 'שבועי'} · ${b.cars || 0} רכבים</div></div>
+            <button class="bk-restore" onclick="restoreBackup('${id}')">שחזר</button>
+          </div>`).join('') : '<div class="no-hist">עוד אין גיבויים בענן</div>'}
+    </div>
+    <button class="add-hist-btn" style="margin-top:12px" onclick="downloadBackup()">⬇ הורד קובץ גיבוי לטלפון</button>
+  `);
+}
+async function backupNow() {
+  if (await makeBackup('manual')) { toast('✅ הגיבוי נשמר בענן'); openBackupModal(); }
+}
+async function restoreBackup(id) {
+  if (!connected) { toast('📴 שחזור דורש קליטה'); return; }
+  const b = backups && backups[id];
+  if (!confirm(`לשחזר את נתוני הרכבים מהגיבוי של ${new Date(b ? b.at : Number(id)).toLocaleString('he-IL')}?\nכל השינויים מאז יוחלפו. לפני השחזור יישמר גיבוי של המצב הנוכחי.`)) return;
+  const snap = await db.ref(`cars_backups/${id}/data`).once('value');
+  const data = snap.val();
+  if (!data) { toast('❌ הגיבוי לא נמצא'); return; }
+  await makeBackup('before-restore');
+  NODES.forEach(n => { if (data[n]) carsSet(n, data[n]); else carsRemove(n); });
+  closeModal(); view = 'list'; selCarId = null; render();
+  toast('✅ הנתונים שוחזרו מהגיבוי');
+}
+
+// ── Load: the copy on the phone first, then live data from Firebase ──
+async function loadData() {
+  const snap = await idbGet('kv', 'snapshot');
+  OUTBOX = (await idbGet('kv', 'outbox')) || [];
+  PENDING_UPLOADS = (await idbGet('kv', 'pendingUploads')) || [];
+  if (snap && snap.data) {
+    RAW = snap.data;
+    OUTBOX.forEach(applyLocal);   // changes not yet sent stay visible
+    syncGlobals(); loaded = 15; render();
+  }
+  OUTBOX.forEach(sendOp);
+  NODES.forEach((node, i) => {
+    db.ref(node).on('value', s => {
+      RAW[node] = s.val() || {};
+      OUTBOX.filter(op => op.path === node || op.path.startsWith(node + '/')).forEach(applyLocal);
+      syncGlobals(); saveSnapshot();
+      serverLoaded |= (1 << i);
+      if (i < 4) loaded |= (1 << i);
+      render();
+      autoBackup();
+    });
   });
+  db.ref('.info/connected').on('value', s => {
+    connected = s.val() === true;
+    if (connected) { uploadPending(); autoBackup(); }
+    if (view === 'list' && (loaded & 15) === 15) renderList();
+  });
+  window.addEventListener('online', () => { db.goOnline(); uploadPending(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { db.goOffline(); db.goOnline(); } });
 }
 
 // ── Local backup ──
-function saveLocalBackup() {
-  try {
-    localStorage.setItem('cars-backup', JSON.stringify({ cars, maint, expenses, hist }));
-    localStorage.setItem('cars-backup-ts', String(Date.now()));
-    if (!backupToastedThisSession) {
-      backupToastedThisSession = true;
-      toast('✅ גיבוי מקומי עודכן');
-    }
-  } catch(e) {}
-}
+function saveLocalBackup() {}
 
 function backupWarningHtml() {
-  const ts = parseInt(localStorage.getItem('cars-backup-ts') || '0');
-  if (!ts) return `<div class="backup-warn">⚠️ לא נמצא גיבוי מקומי — מתחבר לשרת...<span style="margin-right:6px"></span></div>`;
-  const ageMs = Date.now() - ts;
-  if (ageMs < 86400000) return '';
-  const days = Math.floor(ageMs / 86400000);
-  return `<div class="backup-warn">
-    ⚠️ גיבוי אחרון לפני ${days} ${days === 1 ? 'יום' : 'ימים'}
-    <button class="backup-warn-btn" onclick="downloadBackup()">⬇ הורד גיבוי</button>
+  const status = !connected
+    ? `<div class="sync-line">📴 אופליין · מוצג מהטלפון${OUTBOX.length ? ` · ${OUTBOX.length} שינויים ממתינים` : ''}${PENDING_UPLOADS.length ? ` · ${PENDING_UPLOADS.length} קבצים ממתינים` : ''}</div>`
+    : (OUTBOX.length || PENDING_UPLOADS.length ? `<div class="sync-line">⏳ מסנכרן…</div>` : '');
+  if (!backups) return status;
+  const ts = lastBackupAt();
+  if (ts && Date.now() - ts < BACKUP_EVERY + 86400000) return status;
+  const days = ts ? Math.floor((Date.now() - ts) / 86400000) : 0;
+  return status + `<div class="backup-warn">
+    ⚠️ ${ts ? `גיבוי אחרון לפני ${days} ימים` : 'עוד אין גיבוי בענן'}
+    <button class="backup-warn-btn" onclick="backupNow()">☁️ גבה עכשיו</button>
   </div>`;
 }
 
 function downloadBackup() {
   if ((loaded & 15) !== 15) { toast('⏳ ממתין לסנכרון...'); return; }
-  const data = { cars, maint, expenses, hist, exportedAt: new Date().toISOString() };
+  const data = { cars, maint, expenses, hist, docs, notes: carNotes, links, exportedAt: new Date().toISOString() };
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -584,7 +817,6 @@ function downloadBackup() {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
-  localStorage.setItem('cars-backup-ts', String(Date.now()));
   toast('✅ קובץ גיבוי הורד למכשיר');
   if (view === 'list') renderList();
 }
@@ -643,7 +875,7 @@ function renderList() {
         <button class="header-icon-btn" onclick="location.href='index.html'">🏠</button>
         <div class="header-title">🚗 רכבים משפחתיים</div>
         <div style="display:flex;gap:4px">
-          <button class="header-icon-btn" title="הורד גיבוי" onclick="downloadBackup()">💾</button>
+          <button class="header-icon-btn" title="גיבוי" onclick="openBackupModal()">☁️</button>
           <button class="header-icon-btn" onclick="toggleDark()">${isDark?'☀️':'🌙'}</button>
         </div>
       </div>
@@ -746,8 +978,10 @@ function renderDetail() {
               <div class="exp-date">${formatDate(e.date)}</div>
             </div>
             <div class="exp-amount">${fmtAmount(e.amount||0)}</div>
+            <button class="exp-edit" onclick="event.stopPropagation();openExpenseModal('${id}')" aria-label="ערוך">✏️</button>
             <button class="exp-del" onclick="event.stopPropagation();deleteExpense('${id}')">🗑️</button>
-          </div>`).join('')
+          </div>
+          ${filesHtml(`cars_expenses/${id}`, e.files, false)}`).join('')
       : `<div class="no-exp">אין הוצאות רשומות עדיין</div>`;
 
     tabContent = `
@@ -857,10 +1091,13 @@ function switchTab(tab) {
 
 // ── Modal helpers ──
 function closeModal() {
+  _reopen = null;
   const ov = document.getElementById('modal-overlay');
   if (ov) ov.remove();
 }
 function makeOverlay(html) {
+  const old = document.getElementById('modal-overlay');
+  if (old) old.remove();   // one window at a time
   const overlay = document.createElement('div');
   overlay.className = 'overlay';
   overlay.id = 'modal-overlay';
@@ -948,8 +1185,8 @@ function submitCarForm(editId) {
     purchase: document.getElementById('f-purchase').value.trim(),
     color:    document.getElementById('f-color').value,
   };
-  if (editId) db.ref(`cars/${editId}`).update(data);
-  else db.ref('cars').push(data);
+  if (editId) carsUpdate(`cars/${editId}`, data);
+  else carsPush('cars', data);
   closeModal();
 }
 
@@ -982,9 +1219,11 @@ function openMaintModal(key, label) {
                 ${h.note ? `<div class="hist-note">${esc(h.note)}</div>` : ''}
               </div>
               <div class="hist-cost">${h.cost ? fmtAmount(h.cost) : ''}</div>
+              <button class="hist-edit" onclick="openEditHist('${key}','${id}')" aria-label="ערוך">✏️</button>
               <button class="hist-del" onclick="deleteHistEntry('${key}','${id}')">🗑️</button>
             </div>
             ${itemsHtml}
+            ${filesHtml(`cars_hist/${selCarId}/${key}/${id}`, h.files, false)}
           </div>`;
       }).join('')
     : `<div class="no-hist">אין רשומות היסטוריות עדיין</div>`;
@@ -1047,6 +1286,7 @@ function openMaintModal(key, label) {
         <label class="form-label">הערה</label>
         <input class="form-input" id="m-note" placeholder="${isService ? 'שם מוסך...' : 'שם מוסך, חברת ביטוח...'}" style="background:white">
       </div>
+      ${fileInputHtml('m-files')}
     </div>
 
     ${docsHtml}
@@ -1063,6 +1303,7 @@ function openMaintModal(key, label) {
   `);
 
   if (isService) renderServiceItems();
+  _reopen = () => openMaintModal(key, label);
 }
 
 // ── Service items helpers ──
@@ -1116,7 +1357,7 @@ function submitMaintForm(key) {
   const addCal   = document.getElementById('m-cal')?.checked;
 
   if (nextDate) {
-    db.ref(`cars_maint/${selCarId}/${key}`).set({ date: nextDate });
+    carsSet(`cars_maint/${selCarId}/${key}`, { date: nextDate });
     if (addCal) {
       const item = MAINT_ITEMS.find(i => i.key === key);
       addCalendarReminder(item?.label || key, nextDate);
@@ -1124,7 +1365,8 @@ function submitMaintForm(key) {
   }
 
   const validItems = serviceItems.filter(it => it.name.trim());
-  const hasData = cost || note || validItems.length || km;
+  const recFiles = document.getElementById('m-files')?.files;
+  const hasData = cost || note || validItems.length || km || (recFiles && recFiles.length);
 
   if (hasData) {
     const record = {
@@ -1139,7 +1381,8 @@ function submitMaintForm(key) {
         price: it.price ? parseFloat(it.price) : null,
       }));
     }
-    db.ref(`cars_hist/${selCarId}/${key}`).push(record);
+    const { key: recId } = carsPush(`cars_hist/${selCarId}/${key}`, record);
+    if (recFiles && recFiles.length) attachFiles(`cars_hist/${selCarId}/${key}/${recId}`, recFiles);
     serviceItems = [];
   }
   closeModal();
@@ -1169,6 +1412,7 @@ function openAddHistModal(key, label) {
       <label class="form-label">הערה</label>
       <input class="form-input" id="h-note" placeholder="שם מוסך, חברת ביטוח, שנה...">
     </div>
+    ${fileInputHtml('h-files')}
     <button class="btn-save" onclick="submitHistEntry('${key}')">💾 שמור</button>
   `);
 }
@@ -1179,28 +1423,98 @@ function submitHistEntry(key) {
   const note = document.getElementById('h-note').value.trim();
   const km   = document.getElementById('h-km')?.value;
   if (!date) return;
-  db.ref(`cars_hist/${selCarId}/${key}`).push({
+  const recFiles = document.getElementById('h-files')?.files;
+  const { key: recId } = carsPush(`cars_hist/${selCarId}/${key}`, {
     date,
     cost: cost ? parseFloat(cost) : null,
     note: note || null,
     km:   km   ? parseInt(km)     : null,
   });
+  if (recFiles && recFiles.length) attachFiles(`cars_hist/${selCarId}/${key}/${recId}`, recFiles);
   closeModal();
 }
 
+// ── Edit a done record ──
+function openEditHist(key, id) {
+  const h = ((hist[selCarId] || {})[key] || {})[id];
+  if (!h) return;
+  const item = MAINT_ITEMS.find(i => i.key === key);
+  const isService = key === 'service';
+  const recPath = `cars_hist/${selCarId}/${key}/${id}`;
+  serviceItems = (h.items || []).map(it => ({ name: it.name || '', price: it.price ?? '' }));
+  closeModal();
+  makeOverlay(`
+    <button class="modal-close" onclick="closeModal()">✕</button>
+    <div class="modal-title">✏️ עריכה — ${esc(item?.label || '')}</div>
+    <div class="form-row">
+      <div class="form-group">
+        <label class="form-label">תאריך ביצוע</label>
+        <input class="form-input" id="eh-date" type="date" value="${esc(h.date || '')}">
+      </div>
+      <div class="form-group">
+        <label class="form-label">ק"מ בביצוע</label>
+        <input class="form-input" id="eh-km" type="number" inputmode="numeric" value="${h.km ?? ''}">
+      </div>
+    </div>
+    <div class="form-group">
+      <label class="form-label">עלות (₪)</label>
+      <input class="form-input" id="m-cost" type="number" inputmode="decimal" value="${h.cost ?? ''}">
+    </div>
+    ${isService ? `<div style="margin-bottom:12px">
+      <div style="font-size:11px;font-weight:700;color:#64748b;margin-bottom:8px">תכולת הטיפול</div>
+      <div id="service-items-list"></div>
+      <button type="button" class="add-hist-btn" onclick="addServiceItem()" style="margin-top:2px">+ הוסף פריט</button>
+    </div>` : ''}
+    <div class="form-group">
+      <label class="form-label">הערה</label>
+      <input class="form-input" id="eh-note" value="${esc(h.note || '')}">
+    </div>
+    <div class="form-label" style="margin-bottom:6px">קבצים</div>
+    ${filesHtml(recPath, h.files, true) || '<div class="no-hist" style="padding:6px 0">אין קבצים מצורפים</div>'}
+    ${fileInputHtml('eh-files')}
+    <button class="btn-save" onclick="saveEditHist('${key}','${id}')">💾 שמור שינויים</button>
+    <button class="add-hist-btn" style="margin-top:8px" onclick="openMaintModal('${key}','${esc(item?.label || '')}')">← חזרה</button>
+  `);
+  if (isService) renderServiceItems();
+  _reopen = Object.assign(() => openEditHist(key, id), { isForm: true });
+}
+function saveEditHist(key, id) {
+  const date = document.getElementById('eh-date').value;
+  if (!date) { toast('⚠️ בחר תאריך'); return; }
+  const cost = document.getElementById('m-cost').value;
+  const km   = document.getElementById('eh-km').value;
+  const note = document.getElementById('eh-note').value.trim();
+  const upd = { date, cost: cost ? parseFloat(cost) : null, km: km ? parseInt(km) : null, note: note || null };
+  if (key === 'service') {
+    const valid = serviceItems.filter(it => (it.name || '').trim());
+    upd.items = valid.length ? valid.map(it => ({ name: it.name.trim(), price: it.price ? parseFloat(it.price) : null })) : null;
+  }
+  const recPath = `cars_hist/${selCarId}/${key}/${id}`;
+  carsUpdate(recPath, upd);
+  const f = document.getElementById('eh-files')?.files;
+  if (f && f.length) attachFiles(recPath, f);
+  serviceItems = [];
+  toast('✅ הרשומה עודכנה');
+  const item = MAINT_ITEMS.find(i => i.key === key);
+  openMaintModal(key, item?.label || '');
+}
+
 function deleteHistEntry(key, id) {
-  db.ref(`cars_hist/${selCarId}/${key}/${id}`).remove();
+  carsRemove(`cars_hist/${selCarId}/${key}/${id}`);
   // Refresh modal
   const item = MAINT_ITEMS.find(i => i.key === key);
   if (item) openMaintModal(key, item.label);
 }
 
 // ── Expense modal ──
-function openExpenseModal() {
-  const typeOpts = EXPENSE_TYPES.map(t => `<option value="${t}">${t}</option>`).join('');
+function openExpenseModal(editId = null) {
+  const e0 = editId ? (expenses[editId] || {}) : {};
+  const types = e0.type && !EXPENSE_TYPES.includes(e0.type) ? [...EXPENSE_TYPES, e0.type] : EXPENSE_TYPES;
+  const typeOpts = types.map(t => `<option value="${t}" ${t === e0.type ? 'selected' : ''}>${t}</option>`).join('');
+  closeModal();
   makeOverlay(`
     <button class="modal-close" onclick="closeModal()">✕</button>
-    <div class="modal-title">💰 הוספת הוצאה</div>
+    <div class="modal-title">💰 ${editId ? 'עריכת הוצאה' : 'הוספת הוצאה'}</div>
     <div class="form-row">
       <div class="form-group">
         <label class="form-label">סוג</label>
@@ -1208,36 +1522,45 @@ function openExpenseModal() {
       </div>
       <div class="form-group">
         <label class="form-label">סכום (₪)</label>
-        <input class="form-input" id="e-amount" type="number" placeholder="250" inputmode="decimal">
+        <input class="form-input" id="e-amount" type="number" placeholder="250" inputmode="decimal" value="${e0.amount ?? ''}">
       </div>
     </div>
     <div class="form-group">
       <label class="form-label">תאריך</label>
-      <input class="form-input" id="e-date" type="date" value="${todayStr()}">
+      <input class="form-input" id="e-date" type="date" value="${esc(e0.date || todayStr())}">
     </div>
     <div class="form-group">
       <label class="form-label">הערה (אופציונלי)</label>
-      <input class="form-input" id="e-note" placeholder="פז, רחוב הרצל...">
+      <input class="form-input" id="e-note" placeholder="פז, רחוב הרצל..." value="${esc(e0.note || '')}">
     </div>
-    <button class="btn-save" onclick="submitExpenseForm()">💾 שמור</button>
+    ${editId ? filesHtml(`cars_expenses/${editId}`, e0.files, true) : ''}
+    ${fileInputHtml('e-files')}
+    <button class="btn-save" onclick="submitExpenseForm(${editId ? `'${editId}'` : ''})">💾 ${editId ? 'שמור שינויים' : 'שמור'}</button>
   `);
+  _reopen = Object.assign(() => openExpenseModal(editId), { isForm: true });
 }
 
-function submitExpenseForm() {
+function submitExpenseForm(editId = null) {
   const amount = document.getElementById('e-amount').value;
   if (!amount) return;
-  db.ref('cars_expenses').push({
+  const data = {
     carId:  selCarId,
     type:   document.getElementById('e-type').value,
     amount: parseFloat(amount),
     date:   document.getElementById('e-date').value,
     note:   document.getElementById('e-note').value.trim(),
-  });
+  };
+  const files = document.getElementById('e-files')?.files;
+  let id = editId;
+  if (editId) carsUpdate(`cars_expenses/${editId}`, data);
+  else id = carsPush('cars_expenses', data).key;
+  if (files && files.length) attachFiles(`cars_expenses/${id}`, files);
+  if (editId) toast('✅ ההוצאה עודכנה');
   closeModal();
 }
 
 function deleteExpense(id) {
-  db.ref(`cars_expenses/${id}`).remove();
+  carsRemove(`cars_expenses/${id}`);
 }
 
 // ── Links ──
@@ -1266,7 +1589,7 @@ function submitLinkForm() {
   const url  = document.getElementById('l-url').value.trim();
   const note = document.getElementById('l-note').value.trim();
   if (!name && !url) return;
-  db.ref('car_links_global').push({
+  carsPush('car_links_global', {
     name: name || url,
     url:  url  || null,
     note: note || null,
@@ -1275,17 +1598,17 @@ function submitLinkForm() {
 }
 
 function deleteLink(id) {
-  db.ref(`car_links_global/${id}`).remove();
+  carsRemove(`car_links_global/${id}`);
 }
 
 function confirmDeleteCar() {
   const car = cars[selCarId];
   if (!confirm(`למחוק את ${car?.make||''} ${car?.model||''}?\nכל הנתונים יימחקו לצמיתות.`)) return;
-  db.ref(`cars/${selCarId}`).remove();
-  db.ref(`cars_maint/${selCarId}`).remove();
-  db.ref(`cars_hist/${selCarId}`).remove();
+  carsRemove(`cars/${selCarId}`);
+  carsRemove(`cars_maint/${selCarId}`);
+  carsRemove(`cars_hist/${selCarId}`);
   Object.entries(expenses).forEach(([expId, exp]) => {
-    if (exp.carId === selCarId) db.ref(`cars_expenses/${expId}`).remove();
+    if (exp.carId === selCarId) carsRemove(`cars_expenses/${expId}`);
   });
   view = 'list'; selCarId = null; render();
 }
@@ -1333,7 +1656,7 @@ async function handleCarPhotoUpload(input) {
     const snapshot = await storageRef.put(file);
     const url = await snapshot.ref.getDownloadURL();
 
-    await db.ref(`cars/${selCarId}`).update({ photoUrl: url, photoPath: storePath });
+    await carsUpdate(`cars/${selCarId}`, { photoUrl: url, photoPath: storePath });
     if (btn) btn.textContent = '📷';
     toast('✅ תמונת הרכב עודכנה בהצלחה');
   } catch(e) {
@@ -1382,7 +1705,7 @@ async function handleFileUpload(input) {
     const ref = storage.ref(path);
     await ref.put(file);
     const url = await ref.getDownloadURL();
-    db.ref(`cars_docs/${selCarId}/${key}`).push({
+    carsPush(`cars_docs/${selCarId}/${key}`, {
       name: file.name, url, path, uploadedAt: Date.now(),
     });
     toast('✅ המסמך הועלה בהצלחה');
@@ -1401,7 +1724,7 @@ async function handleFileUpload(input) {
 function deleteDoc(key, docId, path) {
   if (!confirm('למחוק מסמך זה?')) return;
   if (path) { try { firebase.storage().ref(path).delete(); } catch(e) {} }
-  db.ref(`cars_docs/${selCarId}/${key}/${docId}`).remove();
+  carsRemove(`cars_docs/${selCarId}/${key}/${docId}`);
   const item = MAINT_ITEMS.find(i => i.key === key);
   if (item) openMaintModal(key, item.label);
 }
@@ -1427,13 +1750,14 @@ function editCarNote() {
 function saveCarNote() {
   const ta = document.getElementById('car-note-ta');
   if (!ta || !selCarId) return;
-  db.ref(`cars_notes/${selCarId}`).set({ text: ta.value, updatedAt: Date.now() });
+  carsSet(`cars_notes/${selCarId}`, { text: ta.value, updatedAt: Date.now() });
   toast('✅ ההערות נשמרו');
 }
 
 // ── Init ──
 if (isDark) document.body.classList.add('dark');
 loadData();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./firebase-messaging-sw.js').catch(() => {});
 </script>
 <input type="file" id="car-file-input"  accept=".pdf,.jpg,.jpeg,.png,.doc,.docx,.gif,.webp" style="display:none">
 <input type="file" id="car-photo-input" accept="image/*" style="display:none">

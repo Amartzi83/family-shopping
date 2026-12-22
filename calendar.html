@@ -384,7 +384,11 @@ function repeatLabel(ev) {
     case 'custom':  base = `כל ${ev.customDays||7} ימים`; break;
     default: return '';
   }
-  if (ev.endDate) base += ` עד ${fmtDate(ev.endDate)}`;
+  if (ev.endDate) {
+    const y = ev.endDate.slice(0, 4);
+    base += ` עד ${fmtDate(ev.endDate)}${y !== String(_today.getFullYear()) ? ' ' + y : ''}`;
+    if (ev.endDate < ds(_today)) base += ' (הסתיים)';
+  }
   return base;
 }
 function blankF() {
